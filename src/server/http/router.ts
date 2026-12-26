@@ -7,7 +7,7 @@ import type { AetherConfig, AutomationRecord, OverviewResponse, ProposalActionTy
 import { queryGitWindow } from '../assets/git-scanner.js'
 import { scanLogArchives } from '../assets/log-scanner.js'
 import { scanSessionArchives } from '../assets/session-scanner.js'
-import { computeNextCronIso } from '../automation/cron.js'
+import { computeNextCronIso, parseCronExpression } from '../automation/cron.js'
 import type { AutomationScheduler } from '../automation/spawner.js'
 import type { AetherPaths } from '../config.js'
 import type { AetherStore } from '../db/store.js'
@@ -16,7 +16,7 @@ import type { WorkflowEngine } from '../graph/engine.js'
 import { CommandError, issueReview } from '../db/requests.js'
 import { diffShadowSnapshots } from '../graph/git-snapshot.js'
 import type { GraphConfigLoader } from '../graph/loader.js'
-import { synthesizeNodeBrief } from '../graph/synthesizer.js'
+import { synthesizeNodeBrief, synthesizeFreeformBrief } from '../graph/synthesizer.js'
 import { createAetherMcpServer } from '../mcp/tools.js'
 import type { SerialWriteQueue } from '../sync/write-queue.js'
 import { searchKnowledgeChunks } from '../vault/parser.js'
@@ -27,6 +27,8 @@ import {
   type RejectionsManager,
   WritebackConflictError,
 } from '../vault/writeback.js'
+import type { DemoSessions } from '../demo.js'
+import type { LocalAccess } from '../security/access.js'
 import type { SseBus } from './sse.js'
 
 const MIME_TYPES: Record<string, string> = {
@@ -64,6 +66,9 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
 }
 
 export interface HttpRouterDeps {
+  shutdown: () => void
+  demos: DemoSessions
+  access: LocalAccess
   config: AetherConfig
   paths: AetherPaths
   webDistDir: string
@@ -86,11 +91,14 @@ function assertHumanCaller(req: IncomingMessage): 'human_web' | 'human_cli' {
 
 export function createAetherHttpServer(deps: HttpRouterDeps): Server {
   return createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host || '127.0.0.1'}`)
-    const method = req.method ?? 'GET'
-    const pathname = url.pathname
-
     try {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const method = req.method ?? 'GET'
+      const pathname = url.pathname
+      deps.access.checkOrigin(req)
+      res.setHeader('Referrer-Policy', 'no-referrer')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.setHeader('X-Frame-Options', 'DENY')
       // 1. Lightweight health probe
       if (pathname === '/api/health' && method === 'GET') {
         sendJson(res, 200, {
@@ -99,6 +107,31 @@ export function createAetherHttpServer(deps: HttpRouterDeps): Server {
           seq: deps.sse.currentSeq(),
         })
         return
+      }
+
+      if (pathname === '/api/session' && method === 'POST') {
+        const body = await readJsonBody(req)
+        deps.access.pair(req, res, String(body.code ?? ''))
+        return sendJson(res, 200, { ok: true })
+      }
+      if (pathname === '/mcp' || pathname.startsWith('/api/')) deps.access.authorize(req, pathname)
+      if (pathname === '/api/shutdown' && method === 'POST') {
+        if (assertHumanCaller(req) !== 'human_cli') throw new CommandError('CLI_ONLY', '请使用本机 CLI。', 403)
+        res.once('finish', () => setImmediate(deps.shutdown))
+        return sendJson(res, 200, { ok: true })
+      }
+      if (pathname === '/api/pair' && method === 'POST') {
+        if (assertHumanCaller(req) !== 'human_cli') throw new CommandError('CLI_ONLY', '仅 CLI 可请求配对码。', 403)
+        return sendJson(res, 200, { code: deps.access.issuePairing() })
+      }
+      if (pathname === '/api/session') {
+        if (method === 'DELETE') deps.access.logout(req, res)
+        return sendJson(res, 200, { ok: true })
+      }
+      if (pathname.startsWith('/api/anchor/')) {
+        const task = deps.store.getTask(pathname.slice('/api/anchor/'.length))
+        if (!task || !['running', 'ready'].includes(task.status)) return sendJson(res, 404, { error: 'No active task' })
+        return sendJson(res, 200, { id: task.id, status: task.status })
       }
 
       // 2. MCP Streamable HTTP endpoint (/mcp)
@@ -137,6 +170,8 @@ export function createAetherHttpServer(deps: HttpRouterDeps): Server {
           req,
           res,
           lastSeqParam !== null ? Number(lastSeqParam) : undefined,
+          url.searchParams.get('stream'),
+          () => deps.access.authorize(req, pathname),
         )
         return
       }
@@ -148,7 +183,13 @@ export function createAetherHttpServer(deps: HttpRouterDeps): Server {
       }
 
       // 5. Static SPA Hosting (dist/web)
-      let filePath = normalize(join(deps.webDistDir, decodeURIComponent(pathname)))
+      const pagePath = decodeURIComponent(pathname)
+      if (!/^\/(?:index\.html|assets\/[\w.-]+\.(?:js|css|svg|png|woff2?))?$/.test(pagePath)) {
+        res.writeHead(404).end('Not found')
+        return
+      }
+      res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+      let filePath = normalize(join(deps.webDistDir, pagePath))
       if (!filePath.startsWith(normalize(deps.webDistDir))) {
         res.writeHead(403).end('Forbidden')
         return
@@ -187,7 +228,7 @@ export function createAetherHttpServer(deps: HttpRouterDeps): Server {
         })
         return
       }
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = deps.store.redactor.redact(err instanceof Error ? err.message : String(err))
       const status = msg.startsWith('HUMAN_ONLY:') ? 403 : 400
       sendJson(res, status, { error: { message: msg } })
     }
@@ -202,9 +243,28 @@ async function handleRestApi(
   query: URLSearchParams,
   deps: HttpRouterDeps,
 ): Promise<void> {
+  if (pathname === '/api/demo' && method === 'POST') {
+    assertHumanCaller(req)
+    return sendJson(res, 200, deps.demos.start())
+  }
+  const demo = pathname.match(/^\/api\/demo\/(demo_\w+)$/)
+  if (demo) {
+    assertHumanCaller(req)
+    if (method === 'DELETE') {
+      deps.demos.remove(demo[1])
+      return sendJson(res, 200, { ok: true })
+    }
+    const session = deps.demos.get(demo[1])
+    if (method === 'GET') return sendJson(res, 200, session.state())
+    if (method === 'POST') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, await session.advance(Number(body.step), body.request_id as string | undefined))
+    }
+  }
+
   // GET /api/overview
   if (pathname === '/api/overview' && method === 'GET') {
-    const allTasks = deps.store.listTasks({ includeCompleted: true })
+    const allTasks = deps.store.listTasks({ includeCompleted: true, all: true })
     const allDocs = deps.store.listKbDocuments()
     const totalChunksRow = deps.store.db.prepare('SELECT COUNT(*) AS c FROM kb_chunks').get() as { c: number }
     const logsCountRow = deps.store.db.prepare('SELECT COUNT(*) AS c FROM temp.asset_logs').get() as { c: number }
@@ -259,7 +319,7 @@ async function handleRestApi(
   // -------------------- Tasks --------------------
   if (pathname === '/api/tasks' && method === 'GET') {
     const includeCompleted = query.get('include_completed') !== 'false'
-    sendJson(res, 200, { tasks: deps.store.listTasks({ includeCompleted }) })
+    sendJson(res, 200, { tasks: deps.store.listTasks({ includeCompleted, all: true }) })
     return
   }
 
@@ -286,7 +346,7 @@ async function handleRestApi(
       sendJson(res, 404, { error: { message: `Task not found: ${taskId}` } })
       return
     }
-    const wf = task.workflow_id ? deps.store.getWorkflow(task.workflow_id)?.parsed : null
+    const wf = deps.store.taskWorkflow(task)?.parsed
     const bl = task.baseline_id ? deps.store.getBaseline(task.baseline_id)?.merged : null
     const currentNode = wf && task.current_node_id ? wf.nodes.find((n) => n.id === task.current_node_id) : null
     const events = deps.store.listTaskEvents(taskId)
@@ -301,10 +361,12 @@ async function handleRestApi(
             includeResumeContext: true,
             events,
           })
-        : null
+        : task.mode === 'freeform' && (task.status === 'running' || task.status === 'ready')
+          ? synthesizeFreeformBrief(deps.store, task) : null
 
     sendJson(res, 200, {
       task,
+      version: deps.store.versionStatus(task),
       decision: task.pending && (req.headers['x-aether-web'] === '1' || req.headers['x-aether-cli'] === '1')
         ? deps.engine.reviewTask(task) : null,
       events,
@@ -313,6 +375,29 @@ async function handleRestApi(
       current_brief: currentBrief,
     })
     return
+  }
+
+  const quick = pathname.match(/^\/api\/tasks\/([\w-]+)\/(note|finish|migration)$/)
+  if (quick && method === 'POST') {
+    const actor = assertHumanCaller(req)
+    const body = await readJsonBody(req)
+    const task = deps.store.getTask(quick[1])
+    if (!task) throw new CommandError('TASK_NOT_FOUND', '任务不存在。', 404)
+    if (quick[2] === 'migration') {
+      return sendJson(res, 200, deps.engine.migrate(task, actor, body.request_id as string | undefined))
+    }
+    const text = String(body.text ?? '').trim()
+    if (!text) throw new Error('请填写进展或结果。')
+    if (quick[2] === 'note') {
+      if (body.expected_revision !== task.revision) throw new CommandError('STALE_STEP', '任务已更新。')
+      return sendJson(res, 200, { task: deps.engine.addNote({ taskId: task.id, text, abandoned: body.abandoned === true }, actor) })
+    }
+    if (task.mode !== 'freeform') throw new Error('请按流程提交证据。')
+    const result = deps.engine.completeStep({
+      taskId: task.id, request_id: String(body.request_id ?? ''), expected_revision: Number(body.expected_revision),
+      attempt: Number(body.attempt), node_id: null, summary: text,
+    }, actor)
+    return sendJson(res, 200, { task: result.task })
   }
 
   const taskDecision = pathname.match(/^\/api\/tasks\/([\w-]+)\/(approve|reject|unblock)$/)
@@ -473,7 +558,10 @@ async function handleRestApi(
       action_type: body.action_type ? (String(body.action_type) as ProposalActionType) : undefined,
       target_rel_path: body.target_rel_path ? String(body.target_rel_path) : undefined,
     }, deps.store)
-    sendJson(res, 200, { proposal: prop, preview: { ...preview, writeback_mode: deps.config.writeback_mode } })
+    const related = deps.store.listProposals('approved').filter(p => p.vault_id === prop.vault_id &&
+      (p.target_rel_path === (body.target_rel_path || prop.target_rel_path) || p.title === prop.title))
+      .slice(0, 5).map(p => ({ id: p.id, title: p.title, path: p.target_rel_path }))
+    sendJson(res, 200, { proposal: prop, preview: { ...preview, related, writeback_mode: deps.config.writeback_mode } })
     return
   }
 
@@ -527,12 +615,36 @@ async function handleRestApi(
     const reason = String(body.reason || '经验方向不准确，予以打回')
     const scope = (body.scope as 'global' | 'baseline' | 'workflow_node' | undefined) ?? 'workflow_node'
 
-    const result = await deps.rejections.rejectProposal(prop.id, String(body.request_id ?? ''), reason, scope)
+    const result = await deps.rejections.rejectProposal(prop.id, String(body.request_id ?? ''), reason, scope, body.record_rule !== false)
     if (prop.status === 'pending') {
-      deps.sse.emit('proposal:updated', { proposal_id: prop.id, status: 'rejected', rejection_id: result.rejection.id })
+      deps.sse.emit('proposal:updated', { proposal_id: prop.id, status: 'rejected', rejection_id: result.rejection?.id })
     }
     sendJson(res, 200, result)
     return
+  }
+
+  if (pathname === '/api/memory' && method === 'GET') {
+    return sendJson(res, 200, { items: deps.store.memory.list(),
+      projects: deps.store.listBaselines().map(b => ({ id: b.id, name: b.name })) })
+  }
+  if (pathname === '/api/memory/review' && method === 'POST') {
+    assertHumanCaller(req)
+    const body = await readJsonBody(req)
+    return sendJson(res, 200, deps.store.memory.review(String(body.doc_id)))
+  }
+  if (pathname === '/api/memory' && method === 'PUT') {
+    assertHumanCaller(req)
+    const body = await readJsonBody(req)
+    const item = deps.store.memory.update(String(body.doc_id), String(body.request_id), body.paused === true,
+      body.baseline_id ? String(body.baseline_id) : null, Number(body.days ?? 0))
+    deps.sse.emit('vault:synced', { action: 'reviewed' })
+    return sendJson(res, 200, item)
+  }
+  if (pathname === '/api/assets/cache' && method === 'DELETE') {
+    assertHumanCaller(req)
+    deps.store.replaceAssetLogs([])
+    deps.store.replaceAssetSessions([])
+    return sendJson(res, 200, { ok: true })
   }
 
   // -------------------- Vault, Search, Rejections & Assets --------------------
@@ -540,7 +652,7 @@ async function handleRestApi(
     const vaultId = query.get('vault_id') || undefined
     sendJson(res, 200, {
       vaults: deps.config.vaults,
-      documents: deps.store.listKbDocuments(vaultId),
+      documents: deps.store.listKbDocuments(vaultId).filter(d => deps.store.memory.allowed(d.doc_id)),
     })
     return
   }
@@ -548,6 +660,7 @@ async function handleRestApi(
   const docChunksMatch = pathname.match(/^\/api\/vault\/documents\/(.+)\/chunks$/)
   if (docChunksMatch && method === 'GET') {
     const docId = decodeURIComponent(docChunksMatch[1])
+    if (!deps.store.memory.allowed(docId)) throw new CommandError('SOURCE_UNAVAILABLE', '文档不可用。', 404)
     sendJson(res, 200, {
       document: deps.store.getKbDocument(docId),
       chunks: deps.store.listKbChunksByDoc(docId),
@@ -651,7 +764,7 @@ async function handleRestApi(
   if (pathname === '/api/automations' && method === 'GET') {
     sendJson(res, 200, {
       automations: deps.store.listAutomations(),
-      runs: deps.store.listAutomationRuns(undefined, 40),
+      runs: deps.store.listAutomationRuns(undefined, 40).map(run => deps.scheduler.describeRun(run)),
       runners: Object.keys(deps.config.headless_runners.runners),
     })
     return
@@ -661,11 +774,14 @@ async function handleRestApi(
     assertHumanCaller(req)
     const body = await readJsonBody(req)
     const cronExpr = body.cron_expr ? String(body.cron_expr).trim() : null
+    if (cronExpr) parseCronExpression(cronExpr)
+    if (body.id && !/^[\w-]+$/.test(String(body.id))) throw new Error('规则编号无效。')
+    if (body.id && deps.store.getAutomation(String(body.id))) throw new CommandError('RULE_EXISTS', '规则编号重复。')
     const auto: AutomationRecord = {
       id: body.id ? String(body.id) : genId('auto'),
       name: String(body.name || '新建自动化任务'),
       cron_expr: cronExpr || null,
-      enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
+      enabled: false,
       allow_overlap: Boolean(body.allow_overlap ?? false),
       timeout_sec: Number(body.timeout_sec ?? 900),
       workflow_id: String(body.workflow_id),
@@ -673,7 +789,7 @@ async function handleRestApi(
       runner_id: String(body.runner_id || deps.config.headless_runners.default),
       inputs: (body.inputs as Record<string, string>) ?? {},
       prompt_override: String(body.prompt_override ?? ''),
-      policy: (body.policy as AutomationRecord['policy']) ?? 'non_destructive',
+      policy: 'non_destructive',
       last_run_at: null,
       next_run_at: computeNextCronIso(cronExpr),
       created_at: nowIso(),
@@ -695,11 +811,18 @@ async function handleRestApi(
     const body = await readJsonBody(req)
     const cronExpr =
       body.cron_expr !== undefined ? (body.cron_expr ? String(body.cron_expr).trim() : null) : existing.cron_expr
+    if (cronExpr) parseCronExpression(cronExpr)
+    if (body.enabled === true) {
+      if (Object.keys(body).some(k => !['enabled', 'request_id'].includes(k))) {
+        throw new Error('请先保存修改，再预览并启用。')
+      }
+      deps.scheduler.confirm(existing.id, String(body.request_id ?? ''), true)
+    }
     const updated = deps.store.upsertAutomation({
       ...existing,
       name: body.name !== undefined ? String(body.name) : existing.name,
       cron_expr: cronExpr,
-      enabled: body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled,
+      enabled: body.enabled === true,
       allow_overlap: body.allow_overlap !== undefined ? Boolean(body.allow_overlap) : existing.allow_overlap,
       timeout_sec: body.timeout_sec !== undefined ? Number(body.timeout_sec) : existing.timeout_sec,
       workflow_id: body.workflow_id !== undefined ? String(body.workflow_id) : existing.workflow_id,
@@ -717,15 +840,33 @@ async function handleRestApi(
 
   if (autoPutMatch && method === 'DELETE') {
     assertHumanCaller(req)
+    if (deps.store.db.prepare("SELECT 1 FROM automation_runs WHERE automation_id=? AND status='running'").get(autoPutMatch[1])) {
+      throw new CommandError('IN_PROGRESS', '请先停止运行中的任务。')
+    }
     deps.store.deleteAutomation(autoPutMatch[1])
     deps.sse.emit('automation:updated', { automation_id: autoPutMatch[1], deleted: true })
     sendJson(res, 200, { ok: true })
     return
   }
 
+  const dryRun = pathname.match(/^\/api\/automations\/([\w-]+)\/preview$/)
+  if (dryRun && method === 'POST') {
+    assertHumanCaller(req)
+    const body = await readJsonBody(req)
+    return sendJson(res, 200, deps.scheduler.preview(dryRun[1], body.enable === true))
+  }
+  const stop = pathname.match(/^\/api\/automations\/runs\/([\w-]+)\/stop$/)
+  if (stop && method === 'POST') {
+    assertHumanCaller(req)
+    await deps.scheduler.stopRun(stop[1])
+    return sendJson(res, 200, { ok: true })
+  }
+
   const autoRunMatch = pathname.match(/^\/api\/automations\/([\w-]+)\/run$/)
   if (autoRunMatch && method === 'POST') {
     assertHumanCaller(req)
+    const body = await readJsonBody(req)
+    deps.scheduler.confirm(autoRunMatch[1], String(body.request_id ?? ''))
     const run = await deps.scheduler.triggerAutomation(autoRunMatch[1], 'manual')
     sendJson(res, 200, { run })
     return

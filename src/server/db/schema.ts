@@ -71,6 +71,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
   tokenize = 'unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS memory_reviews (
+  doc_id TEXT PRIMARY KEY,
+  paused INTEGER NOT NULL,
+  verified_hash TEXT NOT NULL,
+  verified_at TEXT NOT NULL,
+  baseline_id TEXT,
+  expires_at INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS rejections (
   id TEXT PRIMARY KEY,
   scope TEXT NOT NULL,
@@ -106,6 +115,17 @@ CREATE TABLE IF NOT EXISTS tasks (
   updated_at TEXT NOT NULL
 );
 
+-- One immutable, deduplicated definition per workflow version. Project
+-- credentials and private overlays are never copied into these tables.
+CREATE TABLE IF NOT EXISTS workflow_versions (
+  hash TEXT PRIMARY KEY,
+  definition TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_versions (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  workflow_hash TEXT NOT NULL REFERENCES workflow_versions(hash),
+  baseline_hash TEXT
+);
 CREATE TABLE IF NOT EXISTS task_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -125,6 +145,10 @@ CREATE TABLE IF NOT EXISTS task_check_results (
   status TEXT NOT NULL,
   detail TEXT NOT NULL,
   checked_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_sessions (
+  digest TEXT PRIMARY KEY, kind TEXT NOT NULL, expires_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS review_tickets (
@@ -240,6 +264,16 @@ CREATE TABLE IF NOT EXISTS automations (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS automation_consents (
+  automation_id TEXT PRIMARY KEY REFERENCES automations(id) ON DELETE CASCADE,
+  digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cron_slots (
+  automation_id TEXT NOT NULL,
+  minute INTEGER NOT NULL,
+  PRIMARY KEY(automation_id, minute)
+);
+
 CREATE TABLE IF NOT EXISTS automation_runs (
   id TEXT PRIMARY KEY,
   automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
@@ -252,6 +286,7 @@ CREATE TABLE IF NOT EXISTS automation_runs (
   finished_at TEXT
 );
 
+CREATE INDEX IF NOT EXISTS idx_memory_source ON memory_proposals(vault_id, target_rel_path, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id, seq);
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc_id ON kb_chunks(doc_id);

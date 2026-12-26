@@ -6,11 +6,13 @@ export class SecretRedactor {
   private exactSecrets = new Map<string, string>()
 
   private static readonly GENERIC_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
+    { re: /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{18,}\b/g, replacement: '[REDACTED:TOKEN]' },
+    { re: /(\b(?:api_key|api_token|access_token|password|passwd|client_secret|private_key)\s*[:=]\s*)(?!["'\[])[^\s,;]+/gi, replacement: '$1[REDACTED:SECRET]' },
     { re: /\bsk-[A-Za-z0-9_-]{16,}\b/g, replacement: '[REDACTED:API_KEY]' },
     { re: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/gi, replacement: 'Bearer [REDACTED:TOKEN]' },
     { re: /\b(?:LTAI|AKIA|ASIA)[A-Za-z0-9]{12,32}\b/g, replacement: '[REDACTED:ACCESS_KEY]' },
     {
-      re: /(["']?(?:access_key_secret|secret_key|app_secret|api_key|password|passwd|decrypt_key|private_key)["']?\s*[:=]\s*["'])([^"'\r\n]{4,})(["'])/gi,
+      re: /(["']?(?:access_key_secret|secret_key|app_secret|api_key|api_token|access_token|client_secret|password|passwd|decrypt_key|private_key)["']?\s*[:=]\s*["'])([^"'\r\n]{4,})(["'])/gi,
       replacement: '$1[REDACTED:SECRET]$3',
     },
   ]
@@ -55,7 +57,7 @@ export class SecretRedactor {
     if (value && typeof value === 'object') {
       const result: Record<string, unknown> = {}
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        if (/secret|password|passwd|private_key|decrypt_key/i.test(k) && typeof v === 'string' && v.length > 0) {
+        if (/secret|password|passwd|private_key|api_key|access_token|api_token|decrypt_key/i.test(k) && typeof v === 'string' && v.length > 0) {
           result[k] = `[REDACTED:${k}]`
         } else {
           result[k] = this.redactValue(v)

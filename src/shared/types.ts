@@ -17,7 +17,16 @@ export interface SessionArchive {
   dir: string
 }
 
+export interface Permissions {
+  check_roots: string[]
+  check_commands: Record<string, { program: string; args: string[]; cwd: string }>
+  allow_headless: boolean
+  max_concurrent: number
+  max_daily: number
+}
+
 export interface AetherConfig {
+  permissions: Permissions
   server: {
     host: string
     port: number
@@ -369,8 +378,15 @@ export type AutomationRunStatus =
   | 'timed_out'
   | 'interrupted'
   | 'skipped_overlap'
+  | 'incomplete'
+  | 'unverified'
+  | 'stopped'
+  | 'skipped_limit'
 
 export interface AutomationRunRecord {
+  task_status?: TaskStatus
+  process_status?: 'running' | 'exited' | 'failed' | 'skipped' | 'interrupted'
+  verification?: 'pending' | 'checked' | 'human' | 'reported'
   id: string
   automation_id: string
   task_id: string | null
@@ -383,6 +399,9 @@ export interface AutomationRunRecord {
 }
 
 export interface SynthesizedBrief {
+  blocked?: boolean
+  omitted?: number
+  evidence_refs?: string[]
   markdown: string
   estimated_tokens: number
   matched_kb_items: Array<{
@@ -397,6 +416,7 @@ export interface SynthesizedBrief {
 }
 
 export interface SseEnvelope {
+  stream_id: string
   seq: number
   type:
     | 'connected'

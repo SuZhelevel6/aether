@@ -1,3 +1,4 @@
+import { admin, mcp } from './local-client.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -35,7 +36,7 @@ test('A second MCP client can resume a document review after a daemon restart', 
     const daemon = await startAetherDaemon(options)
     const client = new Client({ name, version: '1.0.0' })
     try {
-      await client.connect(new StreamableHTTPClientTransport(new URL('/mcp', daemon.baseUrl)))
+      await client.connect(new StreamableHTTPClientTransport(new URL('/mcp', daemon.baseUrl), mcp(options.aetherHome)))
       return await run(client, daemon.baseUrl)
     } finally {
       try {
@@ -48,6 +49,8 @@ test('A second MCP client can resume a document review after a daemon restart', 
 
   try {
     mkdirSync(folder)
+    mkdirSync(options.aetherHome)
+    writeFileSync(join(options.aetherHome, 'config.yaml'), JSON.stringify({ permissions: { check_roots: [folder] } }))
     writeFileSync(join(folder, 'manifest.json'), JSON.stringify({ files: ['guide.md'] }))
     writeFileSync(join(folder, 'sections.json'), JSON.stringify({ sections: ['A', 'B'] }))
     writeFileSync(join(folder, 'guide.md'), '# Guide\n\n## A\nExample A\n\n## B\nExample B\n')
@@ -82,11 +85,11 @@ test('A second MCP client can resume a document review after a daemon restart', 
       }
       const report = await call(client, 'aether_step_done', { ...binding(step), task_id: id, summary: 'Both examples checked' })
       assert.equal(report.data.result, 'needs_you')
-      const detail = await fetch(`${baseUrl}/api/tasks/${id}`, { headers: { 'x-aether-web': '1' } })
+      const detail = await fetch(`${baseUrl}/api/tasks/${id}`, { headers: { ...admin(options.aetherHome) } })
       const { decision } = await detail.json() as { decision: Record<string, unknown> }
       const approval = await fetch(`${baseUrl}/api/tasks/${id}/approve`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-aether-web': '1' },
+        headers: { 'content-type': 'application/json', ...admin(options.aetherHome) },
         body: JSON.stringify({ ...decision, note: 'Reviewed both sections' }),
       })
       assert.equal(approval.status, 200)

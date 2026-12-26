@@ -1,3 +1,4 @@
+import { admin, mcp } from './local-client.js'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -39,6 +40,7 @@ test('Module 7: Startup orphan reconciliation, single-flight overlap lock, proce
   const paths = resolveAetherPaths(aetherHome)
   ensureAetherDirs(paths)
   const cfg = await loadOrCreateConfig(paths, new (await import('../src/server/sync/write-queue.js')).SerialWriteQueue())
+  cfg.permissions.allow_headless = true
   cfg.headless_runners = {
     default: 'slow_runner',
     runners: {
@@ -99,9 +101,15 @@ test('Module 7: Startup orphan reconciliation, single-flight overlap lock, proce
     assert.equal(reconciledRun?.status, 'interrupted')
 
     // 2. Trigger slow_runner (timeout_sec = 1s) and immediately trigger a second time to verify single-flight skipped_overlap
+    const preview = async () => {
+      const res = await fetch(daemon.baseUrl + '/api/automations/auto_timeout_test/preview', {
+        method: 'POST', headers: admin(aetherHome),
+      })
+      return JSON.stringify({ request_id: (await res.json()).request_id })
+    }
     const firstRunRes = await fetch(`${daemon.baseUrl}/api/automations/auto_timeout_test/run`, {
       method: 'POST',
-      headers: { 'x-aether-web': '1' },
+      headers: admin(aetherHome), body: await preview(),
     })
     const firstRun = ((await firstRunRes.json()) as { run: { id: string; pid: number; status: string } }).run
     assert.equal(firstRun.status, 'running')
@@ -109,7 +117,7 @@ test('Module 7: Startup orphan reconciliation, single-flight overlap lock, proce
 
     const overlapRes = await fetch(`${daemon.baseUrl}/api/automations/auto_timeout_test/run`, {
       method: 'POST',
-      headers: { 'x-aether-web': '1' },
+      headers: admin(aetherHome), body: await preview(),
     })
     const overlapRun = ((await overlapRes.json()) as { run: { status: string } }).run
     assert.equal(overlapRun.status, 'skipped_overlap', 'Second concurrent trigger must be skipped by single-flight lock')
@@ -130,6 +138,11 @@ test('Module 7: Startup orphan reconciliation, single-flight overlap lock, proce
     let registeredMcpUrl = ''
     let eventHandler: ((payload: unknown) => Promise<unknown>) | null = null
 
+    const sample = await fetch(daemon.baseUrl + '/api/tasks', {
+      method: 'POST', headers: admin(aetherHome), body: JSON.stringify({ title: 'Bound example' }),
+    })
+    const taskId = (await sample.json()).task.id
+    const token = mcp(aetherHome).requestInit.headers.authorization.slice(7)
     applyDshPlugin(
       {
         mcp: {
@@ -143,11 +156,11 @@ test('Module 7: Startup orphan reconciliation, single-flight overlap lock, proce
           }
         },
       },
-      { endpoint: daemon.baseUrl },
+      { endpoint: daemon.baseUrl, taskId, token },
     )
 
     assert.equal(registeredMcpUrl, `${daemon.baseUrl}/mcp`)
-    const anchor = await buildCompactionResumeAnchor(daemon.baseUrl)
+    const anchor = await buildCompactionResumeAnchor(daemon.baseUrl, taskId, token)
     assert.ok(anchor && anchor.includes('aether_next'), 'Anchor must reference active task recovery')
 
     const hintsPayload = { systemHints: [] as string[] }

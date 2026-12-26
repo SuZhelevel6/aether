@@ -1,3 +1,5 @@
+import { MemoryReview } from './MemoryReview'
+import { requestJson } from '../api'
 import {
   Archive,
   BookOpen,
@@ -35,7 +37,7 @@ export const VaultAssetsView: React.FC<VaultAssetsViewProps> = ({
   onRefreshAll,
   notify,
 }) => {
-  const [subTab, setSubTab] = useState<'vault' | 'rejections' | 'logs' | 'git_sessions'>('vault')
+  const [subTab, setSubTab] = useState<'vault' | 'rejections' | 'logs' | 'git_sessions' | 'memory'>('vault')
 
   // Vault Docs & Search state
   const [vaults, setVaults] = useState<VaultConfig[]>([])
@@ -184,7 +186,7 @@ export const VaultAssetsView: React.FC<VaultAssetsViewProps> = ({
       setNewRejTitle('')
       setNewRejReason('')
       setNewRejOpen(false)
-      notify('已新增拒绝记忆护栏并同步至 rejections.yaml')
+      notify('已新增已排除的做法并同步至 rejections.yaml')
       onRefreshAll()
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true)
@@ -243,25 +245,28 @@ export const VaultAssetsView: React.FC<VaultAssetsViewProps> = ({
             className={`subtab ${subTab === 'vault' ? 'active' : ''}`}
             onClick={() => setSubTab('vault')}
           >
-            <BookOpen size={14} /> Vault 知识切片与两级检索 ({docs.length})
+            <BookOpen size={14} /> 文档与搜索 ({docs.length})
+          </button>
+          <button className={subTab === 'memory' ? 'subtab active' : 'subtab'} onClick={() => setSubTab('memory')}>
+            <FileText size={14} /> 来源与复核
           </button>
           <button
             className={`subtab ${subTab === 'rejections' ? 'active' : ''}`}
             onClick={() => setSubTab('rejections')}
           >
-            <ShieldBan size={14} /> 拒绝记忆护栏 ({rejections.length})
+            <ShieldBan size={14} /> 已排除的做法 ({rejections.length})
           </button>
           <button
             className={`subtab ${subTab === 'logs' ? 'active' : ''}`}
             onClick={() => setSubTab('logs')}
           >
-            <Archive size={14} /> 本地日志仓索引 ({logs.length})
+            <Archive size={14} /> 日志索引 ({logs.length})
           </button>
           <button
             className={`subtab ${subTab === 'git_sessions' ? 'active' : ''}`}
             onClick={() => setSubTab('git_sessions')}
           >
-            <GitCommit size={14} /> Git 时间窗 & 会话归档
+            <GitCommit size={14} /> Git 与会话
           </button>
         </div>
 
@@ -276,6 +281,13 @@ export const VaultAssetsView: React.FC<VaultAssetsViewProps> = ({
               <Plus size={13} /> 新增避坑红线
             </button>
           )}
+          {(subTab === 'logs' || subTab === 'git_sessions') && <button className="btn btn-sm" onClick={async () => {
+            try {
+              await requestJson('/api/assets/cache', { method: 'DELETE' })
+              setLogs([]); setSessions([])
+              notify('已清除本次日志与会话索引。重扫或重启将按授权目录重建。')
+            } catch (e) { notify(String(e), true) }
+          }}>清除临时索引</button>}
           {(subTab === 'logs' || subTab === 'git_sessions') && (
             <button className="btn btn-soft btn-sm" disabled={scanningAssets} onClick={handleRescanAssets}>
               <RefreshCw size={13} /> {scanningAssets ? '扫描中...' : '重新扫描本地资产'}
@@ -283,6 +295,8 @@ export const VaultAssetsView: React.FC<VaultAssetsViewProps> = ({
           )}
         </div>
       </div>
+
+      {subTab === 'memory' && <MemoryReview notify={notify} />}
 
       {/* Tab 1: Vault Markdown Index & CJK Bigram FTS5 Two-Tier Search */}
       {subTab === 'vault' && (

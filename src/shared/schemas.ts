@@ -14,7 +14,18 @@ export const RunnerTemplateSchema = z.object({
   env: z.record(z.string(), z.string()).optional(),
 })
 
+export const PermissionsSchema = z.object({
+  check_roots: z.array(z.string().min(1)).default([]),
+  check_commands: z.record(z.string(), z.object({
+    program: z.string().min(1), args: z.array(z.string()).default([]), cwd: z.string().min(1),
+  })).default({}),
+  allow_headless: z.boolean().default(false),
+  max_concurrent: z.number().int().min(1).max(16).default(2),
+  max_daily: z.number().int().min(1).max(1000).default(12),
+})
+
 export const AetherConfigSchema = z.object({
+  permissions: PermissionsSchema.default(PermissionsSchema.parse({})),
   server: z
     .object({
       host: z.string().default('127.0.0.1'),

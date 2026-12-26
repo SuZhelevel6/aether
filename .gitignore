@@ -58,3 +58,4 @@ aetherd.lock
 *.local.json
 *.local.yaml.*
 *.local.yml.*
+\n.access-*\n.aether-demo-*/\n*.tgz\n

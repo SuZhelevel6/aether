@@ -9,11 +9,11 @@ inputs:
 nodes:
   - id: n_list
     name: 列出完成项
-    action: "从工作台列出过去 {{inputs.lookback_hours}} 小时内已完成的任务标题。"
+    action: "调用 aether_ready，以 completed_since 限定过去 {{inputs.lookback_hours}} 小时，沿 next_offset 翻页至结束。仅列出本项目已完成项，无结果时将 titles 设为字符串「无完成项」，不要编造。"
     outputs: [titles]
   - id: n_summary
     name: 确认摘要
-    action: "根据 {{out.n_list.titles}} 生成简短摘要，等待用户确认。"
+    action: "根据 {{out.n_list.titles}} 生成摘要，区分已核验成果、待决定事项和未解决风险。不要外发或改笔记，等待用户确认。"
     outputs: [summary]
     guard:
       checkpoint: human

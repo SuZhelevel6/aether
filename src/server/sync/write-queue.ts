@@ -37,7 +37,7 @@ export class SerialWriteQueue {
     return next
   }
 
-  atomicWriteSyncInternal(targetPath: string, content: string): { sha256: string; mtimeMs: number } {
+  atomicWriteSyncInternal(targetPath: string, content: string, mode = 0o600): { sha256: string; mtimeMs: number } {
     const absPath = resolve(targetPath)
     const dir = dirname(absPath)
     mkdirSync(dir, { recursive: true })
@@ -45,7 +45,7 @@ export class SerialWriteQueue {
     const buf = Buffer.from(content, 'utf8')
     let fd: number | undefined
     try {
-      fd = openSync(tmpPath, 'w', 0o644)
+      fd = openSync(tmpPath, 'wx', mode)
       writeSync(fd, buf, 0, buf.length)
       fsyncSync(fd)
       closeSync(fd)
@@ -81,8 +81,8 @@ export class SerialWriteQueue {
    * Atomically writes file via temp file + fsync + rename in the same directory,
    * and registers the resulting (mtimeMs, sha256) in the echo-suppression window.
    */
-  atomicWriteFile(targetPath: string, content: string): Promise<{ sha256: string; mtimeMs: number }> {
-    return this.enqueue(() => this.atomicWriteSyncInternal(targetPath, content))
+  atomicWriteFile(targetPath: string, content: string, mode = 0o600): Promise<{ sha256: string; mtimeMs: number }> {
+    return this.enqueue(() => this.atomicWriteSyncInternal(targetPath, content, mode))
   }
 
   shouldSuppressWatchEvent(targetPath: string, currentMtimeMs: number, currentSha256: string): boolean {

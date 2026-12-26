@@ -7,10 +7,12 @@ import { scanSessionArchives } from './assets/session-scanner.js'
 import { AutomationScheduler } from './automation/spawner.js'
 import { loadOrCreateConfig, resolveAetherPaths } from './config.js'
 import { AetherStore } from './db/store.js'
+import { DemoSessions } from './demo.js'
 import { WorkflowEngine } from './graph/engine.js'
 import { GraphConfigLoader } from './graph/loader.js'
 import { createAetherHttpServer } from './http/router.js'
 import { SseBus } from './http/sse.js'
+import { LocalAccess, assertLoopback } from './security/access.js'
 import { SecretRedactor } from './security/redactor.js'
 import { SerialWriteQueue } from './sync/write-queue.js'
 import { VaultSyncEngine } from './vault/watcher.js'
@@ -39,6 +41,7 @@ export interface RunningDaemon {
   port: number
   host: string
   baseUrl: string
+  issuePairing: () => string
   store: AetherStore
   shutdown: () => Promise<void>
 }
@@ -59,13 +62,16 @@ export async function startAetherDaemon(opts?: {
     config.server.port = opts.portOverride
   }
 
+  assertLoopback(config.server.host)
   seedDefaultConfigsIfEmpty(paths.workflowsDir, paths.baselinesDir)
 
   const redactor = new SecretRedactor()
   const store = new AetherStore(paths.dbPath, redactor)
+  const access = new LocalAccess(paths.homeDir, store)
   const sse = new SseBus(store.latestEventSeq(), 500)
 
   const loader = new GraphConfigLoader(paths, store, writeQueue, (payload) => {
+    if (payload.kind === 'baseline') scanLogArchives(store)
     sse.emit('graph:updated', payload)
   })
   loader.syncAllFromDisk()
@@ -73,6 +79,7 @@ export async function startAetherDaemon(opts?: {
   const rejections = new RejectionsManager(paths.rejectionsPath, store, writeQueue)
   rejections.syncFromDisk()
 
+  store.memory.configure(config.vaults)
   reconcileWritebacks(store, config.vaults)
   const vaultSync = new VaultSyncEngine(config.vaults, store, writeQueue, (payload) => {
     sse.emit('vault:synced', payload)
@@ -80,6 +87,7 @@ export async function startAetherDaemon(opts?: {
   vaultSync.syncAllVaults()
 
   // Initial lightweight asset scan (deferred after server listen unless disabled in unit tests)
+  let closed = false
   if (opts?.enableInitialAssetScan !== false) {
     setTimeout(() => {
       if (closed) return
@@ -104,6 +112,7 @@ export async function startAetherDaemon(opts?: {
     (readyTask) => {
       schedulerRef?.handleHeadlessTaskApproved(readyTask)
     },
+    config.permissions,
   )
 
   engine.reconcileInterruptedChecks()
@@ -122,7 +131,11 @@ export async function startAetherDaemon(opts?: {
   scheduler.ensureDefaultAutomationsSeeded()
 
   const webDistDir = join(REPO_ROOT, 'dist', 'web')
+  const demos = new DemoSessions()
   const server = createAetherHttpServer({
+    shutdown: () => { void shutdown() },
+    demos,
+    access,
     config,
     paths,
     webDistDir,
@@ -149,6 +162,8 @@ export async function startAetherDaemon(opts?: {
   const actualPort = addr.port
   effectiveBaseUrl = `http://${config.server.host}:${actualPort}`
 
+  engine.baseUrl = effectiveBaseUrl
+  scheduler.mcpHttpUrl = effectiveBaseUrl + '/mcp'
   if (opts?.enableWatchers !== false) {
     loader.startWatching()
     vaultSync.startWatching()
@@ -157,10 +172,10 @@ export async function startAetherDaemon(opts?: {
     scheduler.startCronLoop()
   }
 
-  let closed = false
   const shutdown = async () => {
     if (closed) return
     closed = true
+    demos.close()
     loader.stopWatching()
     vaultSync.stopWatching()
     await scheduler.shutdownAllRunners()
@@ -174,6 +189,7 @@ export async function startAetherDaemon(opts?: {
     port: actualPort,
     host: config.server.host,
     baseUrl: effectiveBaseUrl,
+    issuePairing: () => access.issuePairing(),
     store,
     shutdown,
   }

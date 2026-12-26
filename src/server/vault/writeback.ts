@@ -348,16 +348,17 @@ export class RejectionsManager {
     return this.store.listRejections()
   }
 
-  rejectProposal(id: string, requestId: string, reason: string, scope: RejectionItem['scope']) {
+  rejectProposal(id: string, requestId: string, reason: string, scope: RejectionItem['scope'], recordRule = true) {
     return this.writeQueue.enqueue(() => this.store.tx(() => {
-      const request = new CommandRequest(this.store, id, requestId, { operation: 'reject', reason, scope })
-      const previous = request.replay<{ proposal: MemoryProposalRecord; rejection: RejectionItem }>()
+      const request = new CommandRequest(this.store, id, requestId, { operation: 'reject', reason, scope, recordRule })
+      const previous = request.replay<{ proposal: MemoryProposalRecord; rejection: RejectionItem | null }>()
       if (previous) return previous
       const current = this.store.getProposal(id)
       if (!current || current.status !== 'pending') throw new CommandError('STALE_PROPOSAL', '提案已处理。')
       requireReview(this.store, id, requestId, { operation: 'reject', proposal: current })
       request.reserve()
       const proposal = this.store.updateProposalStatus(id, 'rejected')
+      if (!recordRule) return request.finish({ proposal, rejection: null })
       const existing = this.syncFromDisk()
       let rejection = existing.find(item => item.source_proposal_id === id)
       if (!rejection) {

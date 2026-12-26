@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs'
 import { createInterface } from 'node:readline'
+import { localKey } from '../security/access.js'
 import { isProcessAlive } from '../automation/spawner.js'
 import type { AetherPaths } from '../config.js'
 
@@ -65,7 +66,9 @@ export async function ensureDaemonRunningWithLock(params: {
       } else {
         const cliScript = process.argv[1]
         const logFile = openSync(`${paths.logsDir}/aetherd.log`, 'a')
-        const child = spawn(process.execPath, [cliScript, 'serve'], {
+        const runtime = cliScript.endsWith('.ts') ? ['--import', 'tsx'] : []
+        const port = new URL(baseUrl).port || '80'
+        const child = spawn(process.execPath, [...runtime, cliScript, 'serve', '--port', port], {
           detached: true,
           stdio: ['ignore', logFile, logFile],
           env: { ...process.env, AETHER_HOME: paths.homeDir },
@@ -118,7 +121,9 @@ export async function runStdioMcpProxy(paths: AetherPaths, baseUrl: string): Pro
         headers: {
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
+          authorization: 'Bearer ' + localKey(paths.homeDir, 'mcp'),
         },
+        redirect: 'error',
         body: trimmed,
       })
 

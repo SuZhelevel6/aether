@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SseEnvelope } from '../../shared/types.js'
 import { nowIso } from '../db/store.js'
@@ -7,6 +8,7 @@ import { nowIso } from '../db/store.js'
  * and automatic `sync:resync_required` notification on sequence gap after sleep/wake.
  */
 export class SseBus {
+  readonly streamId = randomUUID()
   private clients = new Set<ServerResponse>()
   private ringBuffer: SseEnvelope[] = []
   private readonly maxBufferSize: number
@@ -24,6 +26,7 @@ export class SseBus {
   emit(type: SseEnvelope['type'], payload: Record<string, unknown>, explicitSeq?: number): SseEnvelope {
     this.seqCounter = explicitSeq && explicitSeq > this.seqCounter ? explicitSeq : this.seqCounter + 1
     const envelope: SseEnvelope = {
+      stream_id: this.streamId,
       seq: this.seqCounter,
       type,
       payload,
@@ -46,7 +49,7 @@ export class SseBus {
     return envelope
   }
 
-  handleSubscribe(req: IncomingMessage, res: ServerResponse, lastSeqParam?: number): void {
+  handleSubscribe(req: IncomingMessage, res: ServerResponse, lastSeqParam?: number, streamId?: string | null, authorize?: () => void): void {
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -62,40 +65,32 @@ export class SseBus {
           ? Number(headerLastId)
           : undefined
 
-    // Replay missed events or trigger full resync if gap exceeds ring buffer
-    if (clientLastSeq !== undefined && !Number.isNaN(clientLastSeq) && clientLastSeq < this.seqCounter) {
-      const oldestBuffered = this.ringBuffer[0]?.seq
-      if (oldestBuffered !== undefined && clientLastSeq >= oldestBuffered - 1) {
-        const missed = this.ringBuffer.filter((ev) => ev.seq > clientLastSeq)
-        for (const ev of missed) {
-          res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`)
-        }
-      } else {
-        const resyncMsg: SseEnvelope = {
-          seq: this.seqCounter,
-          type: 'sync:resync_required',
-          payload: { client_last_seq: clientLastSeq, server_seq: this.seqCounter },
-          timestamp: nowIso(),
-        }
-        res.write(`id: ${resyncMsg.seq}\ndata: ${JSON.stringify(resyncMsg)}\n\n`)
-      }
-    } else {
-      const connectedMsg: SseEnvelope = {
-        seq: this.seqCounter,
-        type: 'connected',
-        payload: { seq: this.seqCounter },
-        timestamp: nowIso(),
-      }
-      res.write(`id: ${this.seqCounter}\ndata: ${JSON.stringify(connectedMsg)}\n\n`)
+    const send = (event: SseEnvelope) => res.write(`id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`)
+    const oldest = this.ringBuffer.at(0)?.seq ?? this.seqCounter + 1
+    const different = Boolean(streamId && streamId !== this.streamId)
+    if (different || (clientLastSeq !== undefined &&
+        (!Number.isSafeInteger(clientLastSeq) || clientLastSeq < oldest - 1 || clientLastSeq > this.seqCounter))) {
+      send({
+        stream_id: this.streamId, seq: this.seqCounter, type: 'sync:resync_required',
+        payload: { client_last_seq: clientLastSeq, server_seq: this.seqCounter }, timestamp: nowIso(),
+      })
+    } else if (clientLastSeq !== undefined) {
+      for (const event of this.ringBuffer) if (event.seq > clientLastSeq) send(event)
     }
+    send({
+      stream_id: this.streamId, seq: this.seqCounter, type: 'connected',
+      payload: { seq: this.seqCounter }, timestamp: nowIso(),
+    })
 
     this.clients.add(res)
     const heartbeat = setInterval(() => {
       try {
+        authorize?.()
         res.write(': ping\n\n')
       } catch {
         clearInterval(heartbeat)
         this.clients.delete(res)
+        res.end()
       }
     }, 20_000)
 

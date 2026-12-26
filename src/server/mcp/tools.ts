@@ -1,9 +1,10 @@
-import { CommandError } from '../db/requests.js'
+import { CommandError, CommandRequest } from '../db/requests.js'
 import { readMarkdown, resolveSafeVaultTarget } from '../vault/publish.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import type { SessionArchive, SubItemResult, VaultConfig } from '../../shared/types.js'
+import { readTaskEvidence } from '../graph/synthesizer.js'
 import { queryGitWindow } from '../assets/git-scanner.js'
 import { scanLogArchives } from '../assets/log-scanner.js'
 import { scanSessionArchives } from '../assets/session-scanner.js'
@@ -28,13 +29,14 @@ export interface McpDeps {
 
 type ToolResult = {
   isError?: boolean
+  structuredContent?: Record<string, unknown>
   content: Array<{ type: 'text'; text: string }>
 }
 
 function formatMcpPayload(meta: Record<string, unknown>, markdownBrief?: string): ToolResult {
   const jsonPart = JSON.stringify(meta, null, 2)
   const text = markdownBrief ? `${jsonPart}\n\n---\n\n${markdownBrief}` : jsonPart
-  return { content: [{ type: 'text', text }] }
+  return { structuredContent: { ...meta, ...(markdownBrief ? { markdown: markdownBrief } : {}) }, content: [{ type: 'text', text }] }
 }
 
 function formatMcpError(err: unknown): ToolResult {
@@ -100,10 +102,17 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       description:
         '查看当前工作台任务队列（Needs You / Ready / Running / Blocked）以及可用的母图（Workflows）与项目基线（Baselines）列表。',
       schema: z.object({
+        baseline_id: z.string().optional(),
+        offset: z.number().int().nonnegative().default(0),
+        limit: z.number().int().min(1).max(100).default(30),
+        completed_since: z.string().datetime().optional(),
         include_completed: optBool().describe('是否一并返回最近已完成的任务'),
       }),
       handler: (args) => {
-        const tasks = deps.store.listTasks({ includeCompleted: Boolean(args.include_completed) })
+        const history = args.completed_since ? deps.store.completedSince(args.completed_since)
+          : deps.store.listTasks({ includeCompleted: Boolean(args.include_completed), all: true })
+        const matches = history.filter(t => !args.baseline_id || args.baseline_id === t.baseline_id)
+        const tasks = matches.slice(args.offset, args.offset + args.limit)
         const workflows = deps.store.listWorkflows().map((w) => ({
           id: w.id,
           name: w.name,
@@ -118,13 +127,14 @@ export function createAetherMcpServer(deps: McpDeps): Server {
         }))
 
         return formatMcpPayload({
+          next_offset: args.offset + tasks.length < matches.length ? args.offset + tasks.length : null,
           tasks_by_status: {
             needs_you: tasks.filter((t) => t.status === 'needs_you').map(summarizeTask),
             ready: tasks.filter((t) => t.status === 'ready').map(summarizeTask),
             running: tasks.filter((t) => t.status === 'running').map(summarizeTask),
             blocked: tasks.filter((t) => t.status === 'blocked').map(summarizeTask),
-            ...(args.include_completed
-              ? { completed: tasks.filter((t) => t.status === 'completed').slice(0, 10).map(summarizeTask) }
+            ...(args.include_completed || args.completed_since
+              ? { completed: tasks.filter((t) => t.status === 'completed').map(summarizeTask) }
               : {}),
           },
           pending_memory_proposals: deps.store.listProposals('pending').length,
@@ -140,6 +150,7 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       description:
         '指定 workflow_id + baseline_id（或省略 workflow_id 进入自由探索模式）启动新任务，立即合成并返回首节点执行简报。',
       schema: z.object({
+        request_id: z.string().min(1).max(128).optional().describe('建议提供唯一启动编号，网络重试复用'),
         title: z.string().min(1).describe('任务简明标题'),
         workflow_id: z.string().optional().describe('母图 ID，如 wf_review；省略则创建自由探索任务'),
         baseline_id: z.string().optional().describe('项目基线 ID，如 demo'),
@@ -148,7 +159,7 @@ export function createAetherMcpServer(deps: McpDeps): Server {
         host: z.enum(['cursor', 'dsh', 'headless']).optional().describe('当前调用宿主标识'),
       }),
       handler: (args) => {
-        const res = deps.engine.startTask({
+        const start = () => deps.engine.startTask({
           title: args.title,
           workflowId: args.workflow_id,
           baselineId: args.baseline_id,
@@ -157,17 +168,25 @@ export function createAetherMcpServer(deps: McpDeps): Server {
           policy: args.host === 'headless' ? 'non_destructive' : 'interactive',
           source: args.host ?? 'cursor',
         })
+        const request = args.request_id ? new CommandRequest(deps.store, 'start:' + args.request_id, args.request_id, args) : null
+        const res = !request ? start() : deps.store.tx(() => {
+          const replay = request.replay<ReturnType<typeof start>>()
+          if (replay) return replay
+          request.reserve()
+          return request.finish(start())
+        })
         return formatMcpPayload(
           {
             task_id: res.task.id,
             expected_revision: res.task.revision,
+            ...(res.brief ? { estimated_brief_tokens: res.brief.estimated_tokens, omitted: res.brief.omitted,
+              evidence_refs: res.brief.evidence_refs, execution_blocked: res.brief.blocked } : {}),
             node_id: res.task.current_node_id,
             attempt: res.task.attempt,
             status: res.task.status,
             current_node_id: res.task.current_node_id,
             gated: Boolean(res.gated),
             approval_url: res.approvalUrl,
-            estimated_brief_tokens: res.brief?.estimated_tokens ?? 0,
           },
           res.brief?.markdown,
         )
@@ -181,13 +200,21 @@ export function createAetherMcpServer(deps: McpDeps): Server {
         '断线重连、会话上下文压缩后无损恢复现场，或在人类于 Web/CLI 放行门禁后领取下一节点合成简报与已完成历史轨迹。',
       schema: z.object({
         task_id: z.string().optional().describe('任务 ID；仅有一个活跃任务时可省略'),
+        evidence_ref: z.string().optional().describe('按需读取 index、out:节点、note:序号 或 input:字段'),
+        offset: z.number().int().nonnegative().default(0),
       }),
       handler: (args) => {
+        if (args.evidence_ref) {
+          if (!args.task_id) throw new CommandError('TASK_ID_REQUIRED', '读取证据需要 task_id。', 400)
+          return formatMcpPayload(readTaskEvidence(deps.store, args.task_id, args.evidence_ref, args.offset))
+        }
         const res = deps.engine.getNextBrief(args.task_id)
         return formatMcpPayload(
           {
             task_id: res.task.id,
             expected_revision: res.task.revision,
+            ...(res.brief ? { estimated_brief_tokens: res.brief.estimated_tokens, omitted: res.brief.omitted,
+              evidence_refs: res.brief.evidence_refs, execution_blocked: res.brief.blocked } : {}),
             node_id: res.task.current_node_id,
             attempt: res.task.attempt,
             title: res.task.title,
@@ -245,6 +272,8 @@ export function createAetherMcpServer(deps: McpDeps): Server {
             result: res.status,
             task_id: res.task.id,
             expected_revision: res.task.revision,
+            ...(res.brief ? { estimated_brief_tokens: res.brief.estimated_tokens, omitted: res.brief.omitted,
+              evidence_refs: res.brief.evidence_refs, execution_blocked: res.brief.blocked } : {}),
             node_id: res.task.current_node_id,
             attempt: res.task.attempt,
             task_status: res.task.status,
@@ -295,6 +324,7 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       description:
         '两级知识检索第 1 级：通过 SQLite FTS5 + 中文二元分词检索本地 Markdown 知识库，仅返回章节标题、short_id 与 1 行触发特征摘要，极省上下文 Token。',
       schema: z.object({
+        task_id: z.string().optional().describe('项目限定的记忆必须提供同项目任务编号'),
         query: z.string().min(1).describe('检索关键词、故障现象短语或日志特征码'),
         tags: z.array(z.string()).optional().describe('可选标签过滤，如 ["文档评审"]'),
         vault_id: z.string().optional().describe('可选知识库 ID'),
@@ -304,6 +334,7 @@ export function createAetherMcpServer(deps: McpDeps): Server {
         const hits = searchKnowledgeChunks(deps.store, {
           query: args.query,
           tags: args.tags,
+          baselineId: args.task_id ? deps.store.getTask(args.task_id)?.baseline_id ?? null : null,
           vaultId: args.vault_id,
           limit: args.limit ?? 10,
         })
@@ -330,22 +361,27 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       name: 'aether_kb_read',
       description: '两级知识检索第 2 级：按 short_id（如 kb_a1b2c3d4）或 chunk_id 精确读取单个 Markdown 二级章节或文档导言的完整原文。',
       schema: z.object({
+        task_id: z.string().optional(),
+        offset: z.number().int().nonnegative().default(0),
         id: z.string().min(1).describe('aether_kb_search 或节点简报中给出的 short_id 或路径锚点 ID'),
       }),
       handler: (args) => {
         const chunk = deps.store.getKbChunkByIdOrShort(args.id)
-        if (!chunk) {
+        const project = args.task_id ? deps.store.getTask(args.task_id)?.baseline_id ?? null : null
+        if (!chunk || !deps.store.memory.canUse(chunk.doc_id, project)) {
           return formatMcpError(new Error(`未找到对应的知识库章节: ${args.id}`))
         }
+        const content = Array.from(deps.store.redactor.redact(chunk.content))
         return formatMcpPayload(
           {
+            next_offset: args.offset + 2400 < content.length ? args.offset + 2400 : null,
             id: chunk.short_id,
             chunk_id: chunk.chunk_id,
             rel_path: chunk.rel_path,
             heading: chunk.heading,
             lines: `${chunk.start_line}-${chunk.end_line}`,
           },
-          chunk.content,
+          content.slice(args.offset, args.offset + 2400).join(''),
         )
       },
     }),
@@ -369,7 +405,7 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       handler: (args) => {
         if (args.asset_type === 'log_archive') {
           if (args.refresh) scanLogArchives(deps.store)
-          const items = deps.store.queryAssetLogs(args.query, args.repo_or_archive_id)
+          const items = deps.store.queryAssetLogs(args.query, args.repo_or_archive_id).map(({ abs_path, ...item }) => item)
           return formatMcpPayload({ asset_type: 'log_archive', count: items.length, items })
         }
         if (args.asset_type === 'git_window') {
@@ -382,10 +418,11 @@ export function createAetherMcpServer(deps: McpDeps): Server {
             badRef: args.bad_ref,
             pathPrefix: args.path_prefix,
           })
-          return formatMcpPayload({ asset_type: 'git_window', ...res })
+          const commits = res.commits.map(({ author, ...item }) => item)
+          return formatMcpPayload({ asset_type: 'git_window', commits, available: res.repo_path !== null })
         }
         if (args.refresh) scanSessionArchives(deps.store, deps.sessionArchives)
-        const sessions = deps.store.queryAssetSessions(args.query)
+        const sessions = deps.store.queryAssetSessions(args.query).map(({ session_path, ...item }) => item)
         return formatMcpPayload({ asset_type: 'session_archive', count: sessions.length, items: sessions })
       },
     }),
@@ -417,6 +454,7 @@ export function createAetherMcpServer(deps: McpDeps): Server {
         if (!vault) throw new Error('当前未配置可用的知识库 Vault')
 
         const task = args.task_id ? deps.store.getTask(args.task_id) : null
+        if (args.task_id && !task) throw new CommandError('TASK_NOT_FOUND', '来源任务不存在。', 404)
         const absTarget = resolveSafeVaultTarget(vault, args.target_rel_path)
         const baseHash = readMarkdown(absTarget).hash
 
@@ -458,6 +496,17 @@ export function createAetherMcpServer(deps: McpDeps): Server {
     tools: tools.map((t) => ({
       name: t.name,
       description: t.description,
+      outputSchema: {
+        type: 'object' as const,
+        properties: {
+          task_id: { type: 'string' }, expected_revision: { type: 'integer', minimum: 0 },
+          node_id: { type: ['string', 'null'] }, attempt: { type: 'integer', minimum: 1 },
+          markdown: { type: 'string' }, next_offset: { type: ['integer', 'null'] },
+        },
+        ...(['aether_start', 'aether_step_done'].includes(t.name)
+          ? { required: ['task_id', 'expected_revision', 'node_id', 'attempt'] } : {}),
+        additionalProperties: true,
+      },
       inputSchema: t.inputSchema as { type: 'object'; properties?: Record<string, object> },
     })),
   }))
@@ -468,9 +517,9 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       return formatMcpError(new Error(`未知的 MCP 工具: ${request.params.name}`))
     }
     try {
-      return await tool.invoke(request.params.arguments)
+      return deps.store.redactor.redactValue(await tool.invoke(request.params.arguments))
     } catch (err) {
-      return formatMcpError(err)
+      return deps.store.redactor.redactValue(formatMcpError(err))
     }
   })
 

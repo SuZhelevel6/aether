@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { AetherStore, nowIso } from '../src/server/db/store.js'
 import { WorkflowEngine } from '../src/server/graph/engine.js'
-import { WorkflowSchema } from '../src/shared/schemas.js'
+import { PermissionsSchema, WorkflowSchema } from '../src/shared/schemas.js'
 import type { TaskRecord } from '../src/shared/types.js'
 
 const first = { id: 'a', name: 'First', action: 'collect', outputs: ['links'] }
@@ -195,7 +195,7 @@ test('a dependency resolving cannot bypass write permission, including after rej
 
 test('interrupted shell check requires explicit review and the original request is never executed again', t => {
   const { engine, task, store, file } = fixture(t, [
-    { ...first, guard: { checks: [{ kind: 'command_exit_zero', id: 'demo', command: 'exit 0' }] } }, second,
+    { ...first, guard: { checks: [{ kind: 'command_exit_zero', id: 'demo', command: 'ok' }] } }, second,
   ])
   const request = command(task)
   const old = t.mock.method(store, 'transitionTaskAtomically', () => { throw new Error('simulated interruption') })
@@ -204,7 +204,9 @@ test('interrupted shell check requires explicit review and the original request 
   store.db.prepare('UPDATE command_receipts SET owner_pid = 999999 WHERE subject = ?').run(task.id)
   const reopened = new AetherStore(file)
   try {
-    const other = new WorkflowEngine(reopened, 'http://127.0.0.1')
+    const other = new WorkflowEngine(reopened, 'http://127.0.0.1', undefined, undefined, PermissionsSchema.parse({
+      check_commands: { ok: { program: process.execPath, args: ['-e', 'process.exit(0)'], cwd: tmpdir() } },
+    }))
     other.reconcileInterruptedChecks()
     const pending = reopened.getTask(task.id)!
     assert.equal(pending.pending?.kind, 'interrupted')

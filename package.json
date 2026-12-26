@@ -1,7 +1,7 @@
 {
   "name": "aether-ai",
   "version": "1.0.0",
-  "description": "Aether: Host-agnostic workflow orchestration & vault-first memory engine for personal R&D",
+  "description": "Local task handoff, verified workflows and Markdown memory for AI development tools",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -17,10 +17,16 @@
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit && tsc -p plugins/dsh-plugin/tsconfig.json --noEmit",
     "test": "tsx --test test/*.test.ts",
     "test:batch-a": "tsx --test test/batch-a-*.test.ts",
-    "start": "node dist/server/cli.js serve"
+    "start": "node dist/server/cli.js serve",
+    "test:bcd": "tsx --test test/b-*.test.ts test/c-*.test.ts test/d-*.test.ts",
+    "test:types": "tsc -p tsconfig.test.json",
+    "demo": "node dist/server/cli.js demo",
+    "evaluate": "node scripts/evaluate.mjs",
+    "doctor": "node dist/server/cli.js doctor",
+    "verify": "node scripts/check-runtime.mjs && npm run typecheck && npm run test:types && npm test && npm run build && node scripts/verify-package.mjs"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.22.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
@@ -39,5 +45,28 @@
     "tsx": "^4.23.15",
     "typescript": "^5.8.3",
     "vite": "^8.3.4"
-  }
+  },
+  "packageManager": "bun@1.3.12",
+  "files": [
+    "dist/server/**/*.js",
+    "dist/shared/**/*.js",
+    "dist/web/index.html",
+    "dist/web/assets/*.js",
+    "dist/web/assets/*.css",
+    "seeds/workflows/wf_review.yaml",
+    "seeds/workflows/wf_summary.yaml",
+    "seeds/baselines/demo.yaml",
+    "plugins/dsh-plugin/package.json",
+    "plugins/dsh-plugin/dist/index.js",
+    "plugins/dsh-plugin/dist/index.d.ts",
+    "plugins/dsh-plugin/cordis.patch.yml",
+    "plugins/dsh-plugin/README.md",
+    "plugins/dsh-plugin/LICENSE",
+    "scripts/check-runtime.mjs",
+    "docs/quickstart.md",
+    "docs/hosts.md",
+    "docs/workflows.md",
+    "docs/evaluation.md",
+    "SECURITY.md"
+  ]
 }

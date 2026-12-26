@@ -26,6 +26,7 @@ import type {
   TaskRecord,
   WorkflowRecord,
 } from '../../shared/types'
+import { NextUp, ReviewDemo, TaskHandoff } from './Handoff'
 import { api, formatRelativeTime, type TaskDetailDto, type WritebackPreviewDto } from '../api'
 
 interface WorkbenchViewProps {
@@ -49,7 +50,7 @@ function decisionLabel(task: TaskRecord) {
     case 'write': return '允许当前步骤修改项目文件 · ' + task.current_node_id
     case 'retry': return '子项失败，需要重做本步'
     case 'legacy': return '旧版审批缺少依据，只能重新执行本步或取消任务'
-    case 'interrupted': return '检查中断，核对外部结果后再决定是否重试'
+    case 'interrupted': return '执行中断，核对外部结果后再决定是否重试'
     case 'unblock': return '等待外部条件 · ' + task.wait_reason
     default: return task.status === 'blocked' ? '请先完成前置任务，完成后将自动解除阻塞' : '旧审批缺少依据，不能直接放行'
   }
@@ -82,7 +83,6 @@ function renderUnifiedDiff(diffText: string): React.ReactNode {
 }
 
 export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
-  overview,
   tasks,
   proposals,
   workflows,
@@ -94,6 +94,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   notify,
 }) => {
   const [subMode, setSubMode] = useState<'kanban' | 'staging'>('kanban')
+  const [demoOpen, setDemoOpen] = useState(false)
+  const [project, setProject] = useState('')
   const [showArchived, setShowArchived] = useState(false)
 
   // Task Drawer State
@@ -119,6 +121,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [previewLoading, setPreviewLoading] = useState(false)
   const [rejectModalOpen, setRejectModalOpen] = useState(false)
   const [rejectScope, setRejectScope] = useState<RejectionScope>('workflow_node')
+  const [recordRule, setRecordRule] = useState(false)
   const [rejectReason, setRejectReason] = useState('')
 
   const wfMap = useMemo(() => new Map(workflows.map((w) => [w.id, w])), [workflows])
@@ -159,6 +162,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     return () => { cancelled = true }
   }, [selectedTaskId, reviewRound, notify])
 
+  const activeVersion = tasks.find(t => t.id === selectedTaskId)?.revision
+  useEffect(() => {
+    if (taskDetail && !taskDetail.decision && activeVersion !== undefined && activeVersion > taskDetail.task.revision) {
+      setReviewRound(n => n + 1)
+    }
+  }, [activeVersion, taskDetail])
   const changed = taskDetail && tasks.some(t => t.id === taskDetail.task.id && t.revision > taskDetail.task.revision)
   const refreshReview = () => {
     setTaskDetail(null)
@@ -216,7 +225,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     return () => { cancelled = true; clearTimeout(timer) }
   }, [selectedProposalId, selectedProposal?.status, edits, previewKey])
 
+  const scopedTasks = useMemo(() => project ? tasks.filter(t => (t.baseline_id || '-') === project) : tasks, [tasks, project])
   const columns = useMemo(() => {
+    const tasks = scopedTasks
     const byStatus = {
       needs_you: tasks.filter((t) => t.status === 'needs_you'),
       ready: tasks.filter((t) => t.status === 'ready'),
@@ -225,7 +236,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       archived: tasks.filter(t => t.status === 'completed' || t.status === 'cancelled'),
     }
     return byStatus
-  }, [tasks])
+  }, [scopedTasks])
 
   const handleDecision = async (action: 'approve' | 'reject' | 'unblock') => {
     if (!taskDetail?.decision || changed || busyAction) return
@@ -278,6 +289,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const openRejection = async (id: string) => {
     try {
       const { request_id } = await api.reviewRejection(id)
+      setRecordRule(false)
+      setRejectReason('')
       setRejectTicket({ id, request_id })
       setRejectModalOpen(true)
     } catch (err) { notify(String(err), true) }
@@ -289,10 +302,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     try {
       await api.rejectProposal(selectedProposal.id, {
         scope: rejectScope,
+        record_rule: recordRule,
         reason: rejectReason.trim() || '不符合团队知识沉淀规范，予以打回',
         request_id: rejectTicket.request_id,
       })
-      notify('已打回提案并写入拒绝记忆护栏（后续简报将自动置顶警示）')
+      notify(recordRule ? '已打回，并记录排除原因。' : '已打回，不生成长期规则。')
       setRejectModalOpen(false)
       setRejectReason('')
       onRefreshAll()
@@ -398,68 +412,21 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
   return (
     <div className="view-scroll">
-      {/* Top KPI Strip */}
-      <div className="kpi-strip">
-        <div className={`kpi-card ${columns.needs_you.length > 0 ? 'highlight' : ''}`}>
-          <div>
-            <div className="kpi-label">待你拍板 (Needs You)</div>
-            <div className="kpi-value" style={{ color: columns.needs_you.length ? 'var(--amber)' : undefined }}>
-              {columns.needs_you.length}
-            </div>
+      {subMode === 'kanban' && <NextUp tasks={scopedTasks} open={openTaskDrawer} create={onOpenNewTaskModal} demo={() => setDemoOpen(true)} />}
+      {demoOpen && <ReviewDemo notify={notify} close={() => setDemoOpen(false)} />}
+      {subMode === 'kanban' && !tasks.length && (
+        <section className="getting-started">
+          <h2>完成第一次交接</h2>
+          <div className="first-steps">
+            <div><span>01</span><b>写下目标</b><p>先建快速任务。补一句怎样算完成，先不必配置流程或知识库。</p></div>
+            <div><span>02</span><b>留下依据</b><p>记录做过的检查，也可以把没走通的办法标成已排除。</p></div>
+            <div><span>03</span><b>带到新会话</b><p>核对交接摘要，再复制给下一个 AI。接入 MCP 后可按编号取回任务。</p></div>
           </div>
-          <ShieldAlert size={22} color="var(--amber)" />
-        </div>
-
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">就绪队列 (Ready)</div>
-            <div className="kpi-value" style={{ color: 'var(--brand)' }}>
-              {columns.ready.length}
-            </div>
-          </div>
-          <Play size={20} color="var(--brand)" />
-        </div>
-
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">活跃推进 (Running)</div>
-            <div className="kpi-value" style={{ color: 'var(--emerald)' }}>
-              {columns.running.length}
-            </div>
-          </div>
-          <Layers size={20} color="var(--emerald)" />
-        </div>
-
-        <div
-          className={`kpi-card ${pendingProposals.length > 0 ? 'highlight' : ''}`}
-          style={{ cursor: 'pointer' }}
-          onClick={() => setSubMode('staging')}
-        >
-          <div>
-            <div className="kpi-label">待审海马体经验 (Staging)</div>
-            <div className="kpi-value" style={{ color: 'var(--brand)' }}>
-              {pendingProposals.length}
-            </div>
-          </div>
-          <Sparkles size={20} color="var(--brand)" />
-        </div>
-
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">Vault 知识切片库</div>
-            <div className="kpi-value">
-              {overview?.counts.kb_chunks ?? 0}
-              <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-muted)', marginLeft: 4 }}>
-                节 / {overview?.counts.kb_documents ?? 0} 篇
-              </span>
-            </div>
-          </div>
-          <FileDiff size={20} color="var(--text-muted)" />
-        </div>
-      </div>
-
+          <p className="quiet">文档评审演示只使用临时文件，不访问真实项目，也不调用模型。</p>
+        </section>
+      )}
       {/* Mode Switch Toolbar */}
-      <div
+      {(tasks.length > 0 || proposals.length > 0) && <div
         style={{
           display: 'flex',
           alignItems: 'center',
@@ -475,13 +442,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               className={`subtab ${subMode === 'kanban' ? 'active' : ''}`}
               onClick={() => setSubMode('kanban')}
             >
-              <Layers size={14} /> 多线程任务流看板 ({tasks.length - columns.archived.length})
+              <Layers size={14} /> 任务看板 ({scopedTasks.length - columns.archived.length})
             </button>
             <button
               className={`subtab ${subMode === 'staging' ? 'active' : ''}`}
               onClick={() => setSubMode('staging')}
             >
-              <Sparkles size={14} /> 海马体经验审阅台
+              <Sparkles size={14} /> 经验审阅台
               {pendingProposals.length > 0 && (
                 <span className="nav-badge">{pendingProposals.length}</span>
               )}
@@ -496,6 +463,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {subMode === 'kanban' && tasks.some(t => t.baseline_id) && (
+            <select className="select" style={{ width: 140 }} aria-label="筛选项目" value={project} onChange={e => setProject(e.target.value)}>
+              <option value="">全部项目</option>
+              <option value="-">未关联项目</option>
+              {baselines.map(bl => <option value={bl.id} key={bl.id}>{bl.name}</option>)}
+            </select>
+          )}
           {subMode === 'kanban' && (
             <label
               style={{
@@ -515,21 +489,21 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               显示已结束任务 ({columns.archived.length})
             </label>
           )}
-          <button className="btn btn-primary btn-sm" onClick={onOpenNewTaskModal}>
-            <Plus size={14} /> 发起研发任务
-          </button>
+          {tasks.length > 0 && <button className="btn btn-primary btn-sm" onClick={onOpenNewTaskModal}>
+            <Plus size={14} /> 新建任务
+          </button>}
         </div>
-      </div>
+      </div>}
 
       {/* Mode 1: Four-Column Multi-threaded Kanban */}
-      {subMode === 'kanban' && (
+      {subMode === 'kanban' && tasks.length > 0 && (
         <>
           <div className="kanban-grid">
             <div className="kanban-col">
               <div className="kanban-col-header">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                   <span className="status-dot" style={{ background: 'var(--amber)', boxShadow: 'none' }} />
-                  待你裁决 · Needs You
+                  等待决定
                 </span>
                 <span className="badge badge-amber">{columns.needs_you.length}</span>
               </div>
@@ -546,13 +520,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               <div className="kanban-col-header">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                   <span className="status-dot" style={{ background: 'var(--brand)', boxShadow: 'none' }} />
-                  就绪待领 · Ready
+                  可以接手
                 </span>
                 <span className="badge badge-brand">{columns.ready.length}</span>
               </div>
               <div className="kanban-col-body">
                 {columns.ready.length === 0 ? (
-                  <div className="empty-box">暂无排队就绪任务，点击右上角「发起研发任务」</div>
+                  <div className="empty-box">暂无排队就绪任务，点击右上角「新建任务」</div>
                 ) : (
                   columns.ready.map(renderTaskCard)
                 )}
@@ -563,7 +537,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               <div className="kanban-col-header">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                   <span className="status-dot" />
-                  活跃推进 · Running
+                  正在进行
                 </span>
                 <span className="badge badge-emerald">{columns.running.length}</span>
               </div>
@@ -580,7 +554,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               <div className="kanban-col-header">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                   <span className="status-dot offline" style={{ boxShadow: 'none' }} />
-                  受阻 / 熔断 · Blocked
+                  等待条件
                 </span>
                 <span className="badge badge-rose">{columns.blocked.length}</span>
               </div>
@@ -722,7 +696,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         disabled={busyAction}
                         onClick={() => openRejection(selectedProposal.id)}
                       >
-                        <ThumbsDown size={14} /> 打回并记入拒绝红线
+                        <ThumbsDown size={14} /> 打回提案
                       </button>
                       <button
                         className="btn btn-primary"
@@ -814,6 +788,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       )}
                     </div>
                     <div style={{ flex: 1, overflowY: 'auto', maxHeight: 460 }}>
+                      {previewDto && previewDto.related.length > 0 && <div className="migration">
+                        已有相关经验，请先核对是否重复或矛盾。{previewDto.related.map(r => r.title + ' · ' + r.path).join('，')}
+                      </div>}
                       {selectedProposal.status !== 'pending' ? <div className="empty-box">该提案已处理</div>
                         : previewDto ? renderUnifiedDiff(previewDto.unified_diff)
                         : previewLoading ? <div className="empty-box" role="status">加载预览中…</div>
@@ -838,14 +815,15 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         <div className="modal-backdrop" onClick={() => setRejectModalOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ padding: '15px 18px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>打回提案并写入「拒绝记忆护栏」</div>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>打回这条经验</div>
               <button className="btn btn-icon btn-sm" onClick={() => setRejectModalOpen(false)}>
                 <X size={15} />
               </button>
             </div>
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div>
-                <label className="field-label">生效护栏作用域</label>
+              <label><input type="checkbox" checked={recordRule} onChange={e => setRecordRule(e.target.checked)} /> 将反例保存为长期排除规则</label>
+              {recordRule && <div>
+                <label className="field-label">生效范围</label>
                 <select
                   className="select"
                   value={rejectScope}
@@ -855,9 +833,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   <option value="baseline">当前项目基线级 (baseline)</option>
                   <option value="global">全局永久红线 (global)</option>
                 </select>
-              </div>
+              </div>}
               <div>
-                <label className="field-label">打回原因（后续 AI 执行同类节点时将置顶看到此禁令）</label>
+                <label className="field-label">打回原因</label>
                 <textarea
                   className="textarea"
                   rows={4}
@@ -872,7 +850,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 取消
               </button>
               <button className="btn btn-danger" disabled={busyAction} onClick={handleConfirmRejectProposal}>
-                确认打回并生成护栏
+                {recordRule ? '打回并保存规则' : '仅打回'}
               </button>
             </div>
           </div>
@@ -997,6 +975,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             <div style={{ flex: 1, overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
               {drawerTab === 'brief' && (
                 <>
+                  <TaskHandoff key={taskDetail.task.id} detail={taskDetail} notify={notify}
+                    refresh={() => { onRefreshAll(); refreshReview() }} />
                   {taskDetail.current_brief ? (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
@@ -1017,7 +997,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       <div className="markdown-preview">{taskDetail.current_brief.markdown}</div>
                     </>
                   ) : (
-                    <div className="empty-box">该任务已结束或为自由探索任务，无当前活跃节点简报</div>
+                    <div className="empty-box">当前任务没有可执行的步骤，请查看任务状态与历史。</div>
                   )}
 
                   {Object.keys(taskDetail.task.outputs || {}).length > 0 && (

@@ -11,7 +11,7 @@ import {
   Sun,
   X,
 } from 'lucide-react'
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react'
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   BaselineRecord,
   MemoryProposalRecord,
@@ -21,7 +21,7 @@ import type {
   TaskRecord,
   WorkflowRecord,
 } from '../shared/types'
-import { api, useAetherSse } from './api'
+import { api, requestJson, useAetherSse } from './api'
 import { AutomationsView } from './views/AutomationsView'
 import { VaultAssetsView } from './views/VaultAssetsView'
 import { WorkbenchView } from './views/WorkbenchView'
@@ -53,6 +53,7 @@ export const App: React.FC = () => {
 
   const [sseConnected, setSseConnected] = useState(true)
   const [latestSeq, setLatestSeq] = useState(0)
+  const [automationRevision, setAutomationRevision] = useState(0)
   const [liveLogTick, setLiveLogTick] = useState<{ runId: string; chunk: string } | null>(null)
   const [focusTaskId, setFocusTaskId] = useState<string | null>(null)
 
@@ -62,7 +63,9 @@ export const App: React.FC = () => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
   // New Task Form
-  const [ntMode, setNtMode] = useState<'workflow' | 'freeform'>('workflow')
+  const [ntMode, setNtMode] = useState<'workflow' | 'freeform'>('freeform')
+  const [acceptance, setAcceptance] = useState('')
+  const [nextAction, setNextAction] = useState('')
   const [ntTitle, setNtTitle] = useState('')
   const [ntWfId, setNtWfId] = useState('')
   const [ntBlId, setNtBlId] = useState('')
@@ -85,7 +88,24 @@ export const App: React.FC = () => {
     }, 3600)
   }, [])
 
+  useEffect(() => {
+    const followLink = () => {
+      const [view, params] = window.location.hash.split('?')
+      if (view !== '#workbench') return
+      const id = new URLSearchParams(params).get('task')
+      if (!id) return
+      if (!/^tsk_[\w-]+$/.test(id)) { notify('任务链接无效', true); return }
+      setActiveTab('workbench')
+      setFocusTaskId(id)
+    }
+    followLink()
+    window.addEventListener('hashchange', followLink)
+    return () => window.removeEventListener('hashchange', followLink)
+  }, [notify])
+
+  const refreshGeneration = useRef(0)
   const refreshAll = useCallback(async () => {
+    const generation = ++refreshGeneration.current
     try {
       const [ov, tk, pr, wf, bl, rj] = await Promise.all([
         api.getOverview(),
@@ -95,6 +115,7 @@ export const App: React.FC = () => {
         api.listBaselines(),
         api.listRejections(),
       ])
+      if (generation !== refreshGeneration.current) return
       setOverview(ov)
       setTasks(tk.tasks)
       setProposals(pr.proposals)
@@ -111,9 +132,37 @@ export const App: React.FC = () => {
     void refreshAll()
   }, [refreshAll])
 
+  // Coalesce bursts without silently dropping the last change.
+  const refreshTimer = useRef<number | undefined>(undefined)
+  const needsFullRefresh = useRef(false)
+  useEffect(() => () => window.clearTimeout(refreshTimer.current), [])
+  const scheduleRefresh = (all: boolean) => {
+    needsFullRefresh.current ||= all
+    if (refreshTimer.current !== undefined) return
+    refreshTimer.current = window.setTimeout(async () => {
+      refreshTimer.current = undefined
+      if (needsFullRefresh.current) {
+        needsFullRefresh.current = false
+        await refreshAll()
+        return
+      }
+      const generation = refreshGeneration.current
+      try {
+        const [ov, tk] = await Promise.all([api.getOverview(), api.listTasks(true)])
+        if (generation === refreshGeneration.current) {
+          setOverview(ov)
+          setTasks(tk.tasks)
+        }
+      } catch { void refreshAll() }
+    }, 75)
+  }
+
   // Real-time SSE Event Bus Subscription
   useAetherSse(
     (env: SseEnvelope) => {
+      if (env.type === 'automation:updated' || env.type === 'sync:resync_required') {
+        setAutomationRevision(n => n + 1)
+      }
       if (env.type === 'automation:log') {
         const runId = String(env.payload.run_id ?? '')
         const chunk = String(env.payload.chunk ?? '')
@@ -128,12 +177,12 @@ export const App: React.FC = () => {
         env.type === 'graph:updated' ||
         env.type === 'automation:updated'
       ) {
-        void refreshAll()
+        scheduleRefresh(env.type !== 'task:updated')
       }
     },
     (connected, seq) => {
       setSseConnected(connected)
-      if (seq > 0) setLatestSeq(seq)
+      if (connected) setLatestSeq(seq)
     },
   )
 
@@ -148,8 +197,8 @@ export const App: React.FC = () => {
     for (const inp of selectedNewTaskWf.parsed.inputs) {
       if (inp.default) defaults[inp.key] = inp.default
     }
-    setNtInputs((prev) => ({ ...defaults, ...prev }))
-  }, [selectedNewTaskWf])
+    setNtInputs(defaults)
+  }, [selectedNewTaskWf?.id])
 
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -163,10 +212,12 @@ export const App: React.FC = () => {
             : '自由研发任务'),
         workflow_id: ntMode === 'workflow' ? selectedNewTaskWf?.id : undefined,
         baseline_id: ntBlId || undefined,
-        inputs: ntInputs,
+        inputs: ntMode === 'workflow' ? ntInputs : { acceptance: acceptance.trim(), next_action: nextAction.trim() },
       })
       setNewTaskOpen(false)
       setNtTitle('')
+      setAcceptance('')
+      setNextAction('')
       setActiveTab('workbench')
       setFocusTaskId(res.task.id)
       notify(`已创建任务 ${res.task.id}，已为您生成入口简报`)
@@ -187,6 +238,10 @@ export const App: React.FC = () => {
   const attentionCount =
     (overview?.counts.needs_you_tasks ?? 0) + (overview?.counts.pending_proposals ?? 0)
   const primaryVault = overview?.vaults?.[0]
+  const disconnect = async () => {
+    await requestJson('/api/session', { method: 'DELETE' })
+    window.dispatchEvent(new Event('aether-expired'))
+  }
 
   return (
     <div className="app-shell">
@@ -212,7 +267,7 @@ export const App: React.FC = () => {
                 v1.0
               </span>
             </div>
-            <div className="brand-sub">前额叶编排 · 海马体双向记忆</div>
+            <div className="brand-sub">任务交接与项目记忆</div>
           </div>
         </div>
 
@@ -223,7 +278,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab('workbench')}
           >
             <Kanban size={15} />
-            工作台 Workbench
+            工作台
             {attentionCount > 0 && (
               <span className={`nav-badge ${overview?.counts.needs_you_tasks ? 'urgent' : ''}`}>
                 {attentionCount}
@@ -236,7 +291,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab('constellation')}
           >
             <Network size={15} />
-            知识星图 Constellation
+            流程模板
           </button>
 
           <button
@@ -244,7 +299,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab('vault')}
           >
             <BookOpen size={15} />
-            知识库与资产 Vault
+            知识与资产
           </button>
 
           <button
@@ -252,7 +307,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab('automations')}
           >
             <CalendarClock size={15} />
-            无头调度 Automations
+            自动化
           </button>
         </nav>
 
@@ -289,6 +344,7 @@ export const App: React.FC = () => {
             {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
           </button>
 
+          <button className="btn btn-sm" onClick={disconnect}>断开</button>
           <button className="btn btn-primary btn-sm" onClick={() => setNewTaskOpen(true)}>
             <Plus size={14} /> 发起任务
           </button>
@@ -306,7 +362,7 @@ export const App: React.FC = () => {
             baselines={baselines}
             focusTaskId={focusTaskId}
             onClearFocusTask={() => setFocusTaskId(null)}
-            onOpenNewTaskModal={() => setNewTaskOpen(true)}
+            onOpenNewTaskModal={() => { setNtMode('freeform'); setNewTaskOpen(true) }}
             onRefreshAll={refreshAll}
             notify={notify}
           />
@@ -337,6 +393,7 @@ export const App: React.FC = () => {
             workflows={workflows}
             baselines={baselines}
             liveLogTick={liveLogTick}
+            revision={automationRevision}
             onJumpToTask={(taskId) => {
               setActiveTab('workbench')
               setFocusTaskId(taskId)
@@ -360,7 +417,7 @@ export const App: React.FC = () => {
                 alignItems: 'center',
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: 15 }}>发起新研发任务</div>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>新建任务</div>
               <button className="btn btn-icon btn-sm" onClick={() => setNewTaskOpen(false)}>
                 <X size={15} />
               </button>
@@ -376,14 +433,14 @@ export const App: React.FC = () => {
                   className={`subtab ${ntMode === 'workflow' ? 'active' : ''}`}
                   onClick={() => setNtMode('workflow')}
                 >
-                  母图编排模式 (Workflow)
+                  流程模板
                 </button>
                 <button
                   type="button"
                   className={`subtab ${ntMode === 'freeform' ? 'active' : ''}`}
                   onClick={() => setNtMode('freeform')}
                 >
-                  自由轻量模式 (Freeform)
+                  快速任务
                 </button>
               </div>
 
@@ -399,9 +456,19 @@ export const App: React.FC = () => {
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                {ntMode === 'freeform' && (
+                  <>
+                    <label className="field-label">完成条件（可选）</label>
+                    <input className="input" placeholder="例如，两章示例都能独立运行" value={acceptance}
+                      onChange={e => setAcceptance(e.target.value)} />
+                    <label className="field-label">下一步（可选）</label>
+                    <input className="input" placeholder="先核对哪一项？" value={nextAction}
+                      onChange={e => setNextAction(e.target.value)} />
+                  </>
+                )}
                 {ntMode === 'workflow' && (
                   <div>
-                    <label className="field-label">选择流程母图</label>
+                    <label className="field-label">选择流程模板</label>
                     <select
                       className="select"
                       value={selectedNewTaskWf?.id ?? ''}
@@ -417,13 +484,13 @@ export const App: React.FC = () => {
                 )}
 
                 <div>
-                  <label className="field-label">挂载项目基线</label>
+                  <label className="field-label">项目设置</label>
                   <select
                     className="select"
                     value={ntBlId}
                     onChange={(e) => setNtBlId(e.target.value)}
                   >
-                    <option value="">(不挂载项目基线)</option>
+                    <option value="">(不关联项目)</option>
                     {baselines.map((b) => (
                       <option key={b.id} value={b.id}>
                         {b.name}
@@ -448,7 +515,7 @@ export const App: React.FC = () => {
                     }}
                   >
                     <div className="field-label" style={{ marginBottom: 0 }}>
-                      母图输入参数 ({selectedNewTaskWf.parsed.inputs.length})
+                      流程参数 ({selectedNewTaskWf.parsed.inputs.length})
                     </div>
                     {selectedNewTaskWf.parsed.inputs.map((inp) => (
                       <div key={inp.key}>
@@ -477,7 +544,7 @@ export const App: React.FC = () => {
                   取消
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={ntBusy}>
-                  创建并合成首节点简报
+                  创建任务并查看简报
                 </button>
               </div>
             </form>
@@ -508,7 +575,7 @@ export const App: React.FC = () => {
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
                   <span className="field-label" style={{ marginBottom: 0 }}>
-                    1. Streamable HTTP 直连（推荐 Cursor / Claude Code / Codex）
+                    1. 本机标准输入输出连接 · 凭据由本机自动读取
                   </span>
                   <button
                     className="btn btn-sm"
@@ -516,7 +583,7 @@ export const App: React.FC = () => {
                       copySnippet(
                         'http',
                         JSON.stringify(
-                          { mcpServers: { aether: { url: 'http://127.0.0.1:7520/mcp' } } },
+                          { mcpServers: { aether: { command: 'aether', args: ['mcp'] } } },
                           null,
                           2,
                         ),
@@ -528,7 +595,7 @@ export const App: React.FC = () => {
                 </div>
                 <pre className="markdown-preview" style={{ margin: 0 }}>
                   {JSON.stringify(
-                    { mcpServers: { aether: { url: 'http://127.0.0.1:7520/mcp' } } },
+                    { mcpServers: { aether: { command: 'aether', args: ['mcp'] } } },
                     null,
                     2,
                   )}
@@ -538,14 +605,14 @@ export const App: React.FC = () => {
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
                   <span className="field-label" style={{ marginBottom: 0 }}>
-                    2. Stdio 薄代理模式（需先将 aether 命令加入 PATH）
+                    2. Claude Code · 需先将 aether 加入 PATH
                   </span>
                   <button
                     className="btn btn-sm"
                     onClick={() =>
                       copySnippet(
                         'stdio',
-                        'claude mcp add aether -- aether mcp',
+                        'claude mcp add --transport stdio aether -- aether mcp',
                       )
                     }
                   >
@@ -553,7 +620,7 @@ export const App: React.FC = () => {
                   </button>
                 </div>
                 <pre className="markdown-preview" style={{ margin: 0 }}>
-                  claude mcp add aether -- aether mcp
+                  claude mcp add --transport stdio aether -- aether mcp
                 </pre>
               </div>
             </div>

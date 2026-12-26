@@ -1,7 +1,9 @@
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import type {
   ArtifactCheckDef,
+  Permissions,
   BaselineDef,
   CheckStatus,
   SubItemResult,
@@ -36,6 +38,22 @@ export function isNonEmptyValue(val: unknown): boolean {
   return true
 }
 
+export function inAuthorizedRoot(path: string, roots: string[]) {
+  if (!isAbsolute(path)) return false
+  return roots.some(root => {
+    try {
+      const isInside = (base: string, file: string) => {
+        const part = relative(base, file)
+        return !isAbsolute(part) && part !== '..' && !part.startsWith('..' + sep)
+      }
+      if (!isInside(resolve(root), resolve(path))) return false
+      let parent = path
+      while (!existsSync(parent) && parent !== dirname(parent)) parent = dirname(parent)
+      return isInside(realpathSync(root), realpathSync(parent))
+    } catch { return false }
+  })
+}
+
 /**
  * Evaluates deterministic node artifact checks.
  * Strictly distinguishes 'pass', 'fail', and 'not_run' (never masks skipped checks as passed).
@@ -47,6 +65,7 @@ export function runNodeArtifactChecks(
     baseline?: BaselineDef | null
     out: Record<string, Record<string, unknown>>
   },
+  permissions?: Permissions,
 ): EvaluatedCheck[] {
   const results: EvaluatedCheck[] = []
   const failedPaths = new Set<string>()
@@ -54,6 +73,10 @@ export function runNodeArtifactChecks(
   for (const chk of checks) {
     const resolvedPath = chk.path ? interpolateTemplate(chk.path, ctx) : undefined
 
+    if (permissions && resolvedPath && !inAuthorizedRoot(resolvedPath, permissions.check_roots)) {
+      results.push({ checkId: chk.id, status: 'not_run', detail: '目标不在已授权的 permissions.check_roots 中。' })
+      continue
+    }
     // Unresolved template variable means upstream output wasn't provided -> mark 'not_run'
     if (resolvedPath && /\{\{.*\}\}/.test(resolvedPath)) {
       results.push({
@@ -167,16 +190,18 @@ export function runNodeArtifactChecks(
         results.push({ checkId: chk.id, status: 'not_run', detail: '未配置 command 验证命令' })
         continue
       }
-      const cmdStr = interpolateTemplate(chk.command, ctx)
-      if (/\{\{.*\}\}/.test(cmdStr)) {
-        results.push({ checkId: chk.id, status: 'not_run', detail: `命令含未解析变量: ${cmdStr}` })
+      // Workflow and model data may select an ID but never supply shell code,
+      // argv, a working directory, or an inherited credential-bearing environment.
+      const allowed = permissions?.check_commands
+      const spec = allowed && Object.hasOwn(allowed, chk.command) ? allowed[chk.command] : undefined
+      if (!spec || !isAbsolute(spec.program) || !isAbsolute(spec.cwd) || !existsSync(spec.cwd)) {
+        results.push({ checkId: chk.id, status: 'not_run', detail: '请在本机 check_commands 中授权校验编号及绝对路径。' })
         continue
       }
-      const cwd = chk.cwd ? interpolateTemplate(chk.cwd, ctx) : process.cwd()
       const timeoutMs = Math.round((chk.timeout_sec ?? 15) * 1000)
-
-      const proc = spawnSync('/bin/sh', ['-c', cmdStr], {
-        cwd: existsSync(cwd) ? cwd : process.cwd(),
+      const proc = spawnSync(spec.program, spec.args, {
+        shell: false, cwd: spec.cwd, env: { PATH: process.env.PATH, LANG: process.env.LANG },
+        maxBuffer: 256 * 1024,
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: timeoutMs,
         encoding: 'utf8',

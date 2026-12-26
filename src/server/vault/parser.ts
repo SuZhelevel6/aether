@@ -355,7 +355,7 @@ export function buildSafeFtsMatchQuery(rawQuery: string): { ftsExpr: string | nu
 
 export function searchKnowledgeChunks(
   store: AetherStore,
-  params: { query: string; tags?: string[]; vaultId?: string; limit?: number },
+  params: { query: string; tags?: string[]; vaultId?: string; limit?: number; baselineId?: string | null },
 ): KbChunkRecord[] {
   const limit = Math.min(Math.max(params.limit ?? 12, 1), 50)
   const rawQuery = params.query.trim()
@@ -378,14 +378,12 @@ export function searchKnowledgeChunks(
       sql += ' AND d.vault_id = ?'
       args.push(params.vaultId)
     }
-    if (params.tags && params.tags.length > 0) {
-      for (const tag of params.tags) {
-        sql += ' AND d.tags_json LIKE ?'
-        args.push(`%"${tag.replace(/"/g, '')}"%`)
-      }
+    for (const tag of params.tags ?? []) {
+      sql += ' AND EXISTS (SELECT 1 FROM json_each(d.tags_json) WHERE value = ?)'
+      args.push(tag)
     }
     sql += ' ORDER BY raw_rank ASC LIMIT ?'
-    args.push(limit)
+    args.push(limit * 4)
 
     const rows = store.db.prepare(sql).all(...args) as Array<Record<string, unknown>>
     for (const r of rows) {
@@ -435,8 +433,12 @@ export function searchKnowledgeChunks(
       likeSql += ' AND d.vault_id = ?'
       args.push(params.vaultId)
     }
+    for (const tag of params.tags ?? []) {
+      likeSql += ' AND EXISTS (SELECT 1 FROM json_each(d.tags_json) WHERE value = ?)'
+      args.push(tag)
+    }
     likeSql += ' ORDER BY c.level DESC, c.start_line ASC LIMIT ?'
-    args.push(limit)
+    args.push(limit * 4)
     const rows = store.db.prepare(likeSql).all(...args) as Array<Record<string, unknown>>
     for (const r of rows) {
       const cid = String(r.chunk_id)
@@ -460,5 +462,9 @@ export function searchKnowledgeChunks(
     }
   }
 
-  return [...results.values()].slice(0, limit)
+  const allowed = new Map<string, boolean>()
+  return [...results.values()].filter(item => {
+    if (!allowed.has(item.doc_id)) allowed.set(item.doc_id, store.memory.canUse(item.doc_id, params.baselineId))
+    return allowed.get(item.doc_id)
+  }).slice(0, limit)
 }

@@ -181,6 +181,7 @@ export class GraphConfigLoader {
       cleanYaml = YAML.stringify(parsed)
     }
 
+    if (!/^[\p{L}\p{N}_-]+$/u.test(parsed.id)) throw new Error('流程名称只能使用文字、数字、下划线或短横线。')
     assertExecutableWorkflow(parsed)
     const filePath = join(this.paths.workflowsDir, `${parsed.id}.yaml`)
     const { sha256 } = await this.writeQueue.atomicWriteFile(filePath, cleanYaml)
@@ -254,14 +255,14 @@ export class GraphConfigLoader {
               else this.syncBaselinesDir()
               this.onGraphEvent?.({ kind, filename: String(filename) })
             } catch (err) {
-              console.error(`[aether] Error syncing ${kind} file ${filename}:`, err)
+              console.error('[aether] 无法同步配置，请检查本机 YAML 与流程约束。')
             }
           }, 150)
           this.timers.set(key, timer)
         })
         this.watchers.push(w)
       } catch (err) {
-        console.error(`[aether] Failed watching ${dir}:`, err)
+        console.error('[aether] 无法监听配置目录。')
       }
     }
 

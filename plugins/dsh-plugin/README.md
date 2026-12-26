@@ -1,18 +1,12 @@
-# `@aether/dsh-plugin`
+# @aether/dsh-plugin
 
-面向 **DeepSeek Harness (DSH)** 的 Cordis 薄桥接插件，零状态复制地将 DSH 会话接入本机常驻 `aetherd`（默认 `http://127.0.0.1:7520`）。
+实验性的 DSH / Cordis 桥接。注册本机 Aether MCP 端点，提供 `aggregateFanoutResults`，在宿主压缩上下文时按显式绑定的任务生成恢复提示。
 
-## 核心职责
+安装主程序后，运行 `aether connect dsh --profile default` 先预览配置层，追加 `--apply` 写入。按宿主要求加载生成文件。使用 `aether disconnect dsh --profile default --apply` 移除未被手动修改的配置层。
 
-1. **MCP 自动桥接注册**：向 DSH 注入 `aether` Streamable HTTP MCP 端点（`http://127.0.0.1:7520/mcp`）。
-2. **上下文压缩恢复锚点（Context Compaction Anchor）**：当长对话触发上下文裁剪时，自动从 `aetherd` 拉取当前活跃任务的精简锚点并注入系统提示，引导 Agent 调用 `aether_next(task_id)` 满血恢复。
-3. **Fanout 子代理结果聚合辅助**：提供 `aggregateFanoutResults()` 辅助函数，将 DSH 多子代理并行排查结果规范化为 `aether_step_done.sub_items` 结构。
+- `endpoint` 仅支持本机 HTTP 地址。
+- 访问凭据由 `tokenFile` 指向本机 `.access-mcp` 文件，或从 `AETHER_MCP_TOKEN` 读取。不要在公开配置中保存令牌。
+- `taskId` 或 `AETHER_TASK_ID` 指定允许恢复的任务。未绑定、任务已结束或服务不可用时不注入其他任务。
+- `autoInjectResumeAnchor: false` 关闭压缩恢复提示。
 
-## 安装与挂载
-
-```bash
-# 在项目根目录执行
-npm run build:plugin
-```
-
-在 DSH 配置中合并 `cordis.patch.yml` 或直接加载 `@aether/dsh-plugin`。
+普通 MCP 接入不需要该插件。插件上下文、接口与产物可以在本机验证。具体 DSH 宿主版本兼容性需另行验证。

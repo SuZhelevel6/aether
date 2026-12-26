@@ -1,5 +1,5 @@
-import { existsSync, type FSWatcher, readdirSync, readFileSync, statSync, watch } from 'node:fs'
-import { join, relative, sep } from 'node:path'
+import { existsSync, lstatSync, type FSWatcher, readdirSync, readFileSync, statSync, watch } from 'node:fs'
+import { join, relative, resolve, sep } from 'node:path'
 import YAML from 'yaml'
 import type { VaultConfig } from '../../shared/types.js'
 import type { AetherStore } from '../db/store.js'
@@ -36,6 +36,19 @@ export function isVaultPathAllowed(vault: VaultConfig, relPosixPath: string): bo
   return true
 }
 
+function safeDescendant(root: string, target: string) {
+  const rel = relative(resolve(root), resolve(target))
+  if (rel.startsWith('..')) return false
+  let current = root
+  try {
+    for (const segment of ['', ...rel.split(sep)]) {
+      current = join(current, segment)
+      if (lstatSync(current).isSymbolicLink()) return false
+    }
+    return true
+  } catch { return false }
+}
+
 function walkMarkdownFiles(vault: VaultConfig): Array<{ relPath: string; absPath: string }> {
   const out: Array<{ relPath: string; absPath: string }> = []
   if (!existsSync(vault.root_path)) return out
@@ -69,6 +82,7 @@ function walkMarkdownFiles(vault: VaultConfig): Array<{ relPath: string; absPath
   }
 
   for (const d of startDirs) {
+    if (!safeDescendant(vault.root_path, d)) continue
     visit(d)
   }
   return out
@@ -140,6 +154,9 @@ export class VaultSyncEngine {
     absPath: string,
     force = false,
   ): { updated: boolean; relocatedLinks: number } {
+    if (!isVaultPathAllowed(vault, relPath) || !safeDescendant(vault.root_path, absPath)) {
+      return { updated: false, relocatedLinks: 0 }
+    }
     let st
     try {
       st = statSync(absPath)
@@ -256,7 +273,7 @@ export class VaultSyncEngine {
         })
         this.watchers.push(watcher)
       } catch (err) {
-        console.error(`[aether] Failed to watch vault ${vault.root_path}:`, err)
+        console.error('[aether] 无法监听知识库，请检查本机访问权限。')
       }
     }
   }

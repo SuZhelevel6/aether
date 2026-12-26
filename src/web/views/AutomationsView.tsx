@@ -19,6 +19,7 @@ import type {
 import { api, formatRelativeTime } from '../api'
 
 interface AutomationsViewProps {
+  revision: number
   workflows: WorkflowRecord[]
   baselines: BaselineRecord[]
   liveLogTick: { runId: string; chunk: string } | null
@@ -31,6 +32,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   workflows,
   baselines,
   liveLogTick,
+  revision,
   onJumpToTask,
   onRefreshAll,
   notify,
@@ -44,6 +46,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   const [busy, setBusy] = useState(false)
 
   // Create Modal Fields
+  const [review, setReview] = useState<{ rule: AutomationRecord; preview: Awaited<ReturnType<typeof api.previewAutomation>>; enable: boolean } | null>(null)
   const [formName, setFormName] = useState('')
   const [formCron, setFormCron] = useState('')
   const [formWfId, setFormWfId] = useState('')
@@ -71,7 +74,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
 
   useEffect(() => {
     void loadData()
-  }, [loadData])
+  }, [loadData, revision])
 
   useEffect(() => {
     if (!selectedRunId) {
@@ -84,6 +87,12 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
       .catch(() => {})
   }, [selectedRunId, runs])
 
+  useEffect(() => {
+    if (!runs.some(r => r.status === 'running')) return
+    const timer = setTimeout(() => { void loadData() }, 1600)
+    return () => clearTimeout(timer)
+  }, [runs, loadData])
+
   // Stream live log chunks from SSE
   useEffect(() => {
     if (liveLogTick && liveLogTick.runId === selectedRunId) {
@@ -93,15 +102,29 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
     }
   }, [liveLogTick, selectedRunId])
 
-  const handleRunNow = async (auto: AutomationRecord) => {
+  const preview = async (rule: AutomationRecord, enable = false) => {
+    try { setReview({ rule, enable, preview: await api.previewAutomation(rule.id, enable) }) }
+    catch (err) { notify(String(err), true) }
+  }
+
+  const handleRunNow = async () => {
+    if (!review || busy) return
+    const { rule: auto, enable } = review
+    const request_id = review.preview.request_id
+    setReview(null)
     setBusy(true)
     try {
-      const res = await api.runAutomationNow(auto.id)
+      if (enable) {
+        await api.updateAutomation(auto.id, { enabled: true, request_id })
+        await loadData()
+        return
+      }
+      const res = await api.runAutomationNow(auto.id, request_id)
       setSelectedRunId(res.run.id)
       notify(
         res.run.status === 'skipped_overlap'
           ? '单飞锁生效：上一个实例仍在运行，已跳过重叠调度'
-          : `已拉起无头进程组 (Run ${res.run.id})`,
+          : '运行状态 · ' + res.run.status,
       )
       await loadData()
       onRefreshAll()
@@ -113,6 +136,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
   }
 
   const handleToggleEnabled = async (auto: AutomationRecord) => {
+    if (!auto.enabled) return preview(auto, true)
     try {
       await api.updateAutomation(auto.id, { enabled: !auto.enabled })
       notify(auto.enabled ? `已暂停定时规则「${auto.name}」` : `已启用定时规则「${auto.name}」`)
@@ -176,6 +200,23 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
 
   return (
     <div className="view-scroll">
+      {review && <div className="modal-backdrop">
+        <section className="modal-card guide-card" role="dialog" aria-label="执行预演">
+          <h2>执行预演 · {review.rule.name}</h2>
+          <p>尚未启动任何进程。将用 {review.preview.program} 执行「{review.preview.template}」的 {review.preview.steps} 个步骤。</p>
+          <p>需确认的写入步骤 · {review.preview.writes.join('、') || '无'}<br/>
+            {review.preview.timezone} · 超时 {review.preview.timeout} 秒 · 同时最多 {review.preview.max_concurrent} 个 · 每天最多 {review.preview.max_daily} 次</p>
+          <p>传入的自定义环境变量名 · {review.preview.environment_keys.join('、') || '无'}。外部工具可读取当前账号授权的文件，也可能联网或产生费用。</p>
+          {review.rule.workflow_id === 'wf_summary' && <p>最近 {review.preview.hours} 小时内完成 {review.preview.count} 项。当前待决定 {review.preview.pending_decisions} 项，受阻 {review.preview.blocked} 项。
+            {review.preview.titles.length > 0 && '前十项 · ' + review.preview.titles.join('、')}</p>}
+          {!review.preview.enabled && <p role="alert">尚未授权外部执行。请检查本机 config.yaml 的 permissions.allow_headless 和执行器配置。</p>}
+          <div className="handoff-row">
+            <button className="btn" onClick={() => setReview(null)}>关闭预演</button>
+            <button className="btn btn-primary" disabled={!review.preview.enabled || busy} onClick={handleRunNow}>
+              {review.enable ? '确认启用规则' : '确认外部执行'}</button>
+          </div>
+        </section>
+      </div>}
       <div
         style={{
           display: 'flex',
@@ -187,9 +228,9 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
         }}
       >
         <div>
-          <h2 style={{ margin: 0, fontSize: 17 }}>Cron 无头调度与单飞进程组中心</h2>
+          <h2 style={{ margin: 0, fontSize: 17 }}>定时与手动运行</h2>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
-            所有后台任务默认运行在 <code className="mono">non_destructive</code> 物理安全策略与独立进程组超时保护下，遇写操作或人工关卡自动挂起等待你裁决。
+            先预演，确认后再启动外部程序。流程中的写入步骤需要授权，外部程序本身仍使用本机账号权限。
           </div>
         </div>
         <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
@@ -197,7 +238,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
         </button>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '430px minmax(0, 1fr)', gap: 16 }}>
+      <div className="automation-grid">
         {/* Left: Automation Rule Cards */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {automations.length === 0 ? (
@@ -252,9 +293,9 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                     <button
                       className="btn btn-soft btn-sm"
                       disabled={busy}
-                      onClick={() => handleRunNow(auto)}
+                      onClick={() => preview(auto)}
                     >
-                      <Play size={12} /> 立即运行
+                      <Play size={12} /> 预演
                     </button>
                     <button className="btn btn-danger btn-sm" onClick={() => handleDelete(auto)}>
                       <Trash2 size={12} />
@@ -279,7 +320,7 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
             <div className="field-label">无头进程组执行记录 ({runs.length})</div>
             {runs.length === 0 ? (
               <div className="empty-box" style={{ padding: 16 }}>
-                尚无运行历史，点击左侧「立即运行」可实时测试无头调度与日志流
+                尚无运行历史，先点击左侧「预演」，核对范围后再决定是否运行
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -300,8 +341,15 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                         border: `1px solid ${selected ? 'var(--brand)' : 'var(--border-subtle)'}`,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span className={`badge ${statusBadgeClass(r.status)}`}>{r.status}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className={`badge ${statusBadgeClass(r.status)}`}>{{ incomplete: '未交付', unverified: '仅报告', stopped: '手动停止', failed: '失败', interrupted: '已中断',
+                            paused_needs_you: '待审阅', timed_out: '已超时', succeeded: '已完成', running: '执行中',
+                            skipped_overlap: '已有运行', skipped_limit: '已达上限' }[r.status]}</span>
+                        <span className="quiet">进程 {r.process_status && { skipped: '未启动', exited: '正常退出', failed: '异常退出', interrupted: '中断', running: '运行中' }[r.process_status]} · 任务 {r.task_status || '—'} · {r.verification && { human: '人工接受', checked: '系统校验', pending: '待核验', reported: '仅自述' }[r.verification]}</span>
+                        {r.status === 'running' && <button className="btn btn-danger btn-sm" onClick={async e => {
+                          e.stopPropagation()
+                          try { await api.stopAutomation(r.id); await loadData() } catch (error) { notify(String(error), true) }
+                        }}>停止</button>}
                         <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
                           {r.id}
                         </span>

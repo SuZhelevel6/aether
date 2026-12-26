@@ -28,6 +28,7 @@ import type {
 } from '../shared/types'
 
 export interface WritebackPreviewDto {
+  related: Array<{ id: string; title: string; path: string }>
   request_id: string
   writeback_mode: 'reviewed' | 'preview_only'
   abs_path: string
@@ -41,6 +42,7 @@ export interface WritebackPreviewDto {
 
 export interface TaskDetailDto {
   task: TaskRecord
+  version: { pinned: string | null; current: string | null; missing: boolean; changed: boolean; baseline_changed: boolean }
   decision: DecisionTicket | null
   events: TaskEventRecord[]
   checks: TaskCheckResultRecord[]
@@ -48,7 +50,7 @@ export interface TaskDetailDto {
   current_brief: SynthesizedBrief | null
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+export async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers: {
@@ -58,6 +60,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     },
   })
   const data = await res.json().catch(() => ({}))
+  if (res.status === 401) window.dispatchEvent(new Event('aether-expired'))
   if (!res.ok) {
     const errMsg =
       (data as { error?: { message?: string } })?.error?.message ||
@@ -140,9 +143,9 @@ export const api = {
     requestJson<{ proposal: MemoryProposalRecord; request_id: string }>('/api/proposals/' + id),
   rejectProposal: (
     proposalId: string,
-    body: { request_id: string; reason: string; scope: RejectionScope },
+    body: { request_id: string; reason: string; scope: RejectionScope; record_rule: boolean },
   ) =>
-    requestJson<{ proposal: MemoryProposalRecord; rejection: RejectionItem }>(
+    requestJson<{ proposal: MemoryProposalRecord; rejection: RejectionItem | null }>(
       `/api/proposals/${proposalId}/reject`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
@@ -260,7 +263,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateAutomation: (id: string, payload: Partial<AutomationRecord>) =>
+  updateAutomation: (id: string, payload: Partial<AutomationRecord> & { request_id?: string }) =>
     requestJson<{ automation: AutomationRecord }>(`/api/automations/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
@@ -269,10 +272,17 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/automations/${id}`, {
       method: 'DELETE',
     }),
-  runAutomationNow: (id: string) =>
+  previewAutomation: (id: string, enable = false) =>
+    requestJson<{ request_id: string; enabled: boolean; program: string; template: string; steps: number; writes: string[];
+      pending_decisions: number; blocked: number; environment_keys: string[];
+      timezone: string; max_concurrent: number; max_daily: number; hours: number; count: number; titles: string[]; timeout: number }>(
+      '/api/automations/' + id + '/preview', { method: 'POST', body: JSON.stringify({ enable }) }),
+  stopAutomation: (id: string) =>
+    requestJson('/api/automations/runs/' + id + '/stop', { method: 'POST', body: '{}' }),
+  runAutomationNow: (id: string, request_id: string) =>
     requestJson<{ run: AutomationRunRecord }>(`/api/automations/${id}/run`, {
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify({ request_id }),
     }),
   getAutomationRunLogs: (runId: string) =>
     requestJson<{ run: AutomationRunRecord; logs: string }>(`/api/automations/runs/${runId}/logs`),
@@ -286,6 +296,7 @@ export function useAetherSse(
   onStatusChange?: (connected: boolean, latestSeq: number) => void,
 ): void {
   const lastSeqRef = useRef<number>(0)
+  const stream = useRef<string | null>(null)
   const onEventRef = useRef(onEvent)
   const onStatusRef = useRef(onStatusChange)
   onEventRef.current = onEvent
@@ -299,35 +310,30 @@ export function useAetherSse(
     const connect = () => {
       if (disposed) return
       const url =
-        lastSeqRef.current > 0 ? `/api/events?last_seq=${lastSeqRef.current}` : '/api/events'
+        stream.current ? '/api/events?last_seq=' + lastSeqRef.current + '&stream=' + encodeURIComponent(stream.current) : '/api/events'
       es = new EventSource(url)
 
       const handleRaw = (e: MessageEvent) => {
         try {
           const parsed = JSON.parse(e.data) as SseEnvelope
-          if (typeof parsed.seq === 'number' && parsed.seq > lastSeqRef.current) {
-            lastSeqRef.current = parsed.seq
+          if (disposed || !Number.isSafeInteger(parsed.seq)) return
+          const same = stream.current === parsed.stream_id
+          const sync = parsed.type === 'sync:resync_required' || parsed.type === 'connected'
+          if (!sync && same && parsed.seq <= lastSeqRef.current) return
+          const gap = !same || parsed.seq > lastSeqRef.current + 1
+          stream.current = parsed.stream_id
+          lastSeqRef.current = parsed.seq
+          onStatusRef.current?.(true, parsed.seq)
+          if (gap && parsed.type !== 'sync:resync_required') {
+            onEventRef.current({ ...parsed, type: 'sync:resync_required' })
           }
-          onStatusRef.current?.(true, lastSeqRef.current)
           onEventRef.current(parsed)
         } catch {
-          // ignore malformed keepalive
+          // Ignore malformed frames. A sequence gap requests a full resync.
         }
       }
 
-      const eventTypes: SseEnvelope['type'][] = [
-        'connected',
-        'sync:resync_required',
-        'task:updated',
-        'proposal:updated',
-        'vault:synced',
-        'graph:updated',
-        'automation:updated',
-        'automation:log',
-      ]
-      for (const t of eventTypes) {
-        es.addEventListener(t, handleRaw as EventListener)
-      }
+      es.onmessage = handleRaw
 
       es.onopen = () => {
         onStatusRef.current?.(true, lastSeqRef.current)

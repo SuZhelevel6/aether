@@ -1,3 +1,4 @@
+import { admin, mcp } from './local-client.js'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -30,7 +31,7 @@ async function setup(t: TestContext) {
   await restart()
   async function api(path: string, body?: unknown, expected = 200) {
     const res = await fetch(app!.baseUrl + '/api/' + path, {
-      method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', 'x-aether-web': '1' },
+      method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', ...admin(dir) },
       body: JSON.stringify(body),
     })
     const json = await res.json()
@@ -40,7 +41,7 @@ async function setup(t: TestContext) {
   async function client() {
     const c = new Client({ name: 'test-reviewer', version: '1.0' })
     clients.push(c)
-    await c.connect(new StreamableHTTPClientTransport(new URL('/mcp', app!.baseUrl)))
+    await c.connect(new StreamableHTTPClientTransport(new URL('/mcp', app!.baseUrl), mcp(dir)))
     return async (name: string, args: Record<string, unknown>, error: boolean | 'either' = false) => {
       const res = await c.callTool({ name, arguments: args })
       const text = (res.content as Array<{ text: string }>)[0].text

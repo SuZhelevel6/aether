@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import YAML from 'yaml'
-import { AetherConfigSchema } from '../shared/schemas.js'
+import { AetherConfigSchema, PermissionsSchema } from '../shared/schemas.js'
 import type { AetherConfig } from '../shared/types.js'
 import { SerialWriteQueue } from './sync/write-queue.js'
 
@@ -34,11 +34,11 @@ export function resolveAetherPaths(customHome?: string): AetherPaths {
 }
 
 export function ensureAetherDirs(paths: AetherPaths): void {
-  mkdirSync(paths.homeDir, { recursive: true })
-  mkdirSync(paths.workflowsDir, { recursive: true })
-  mkdirSync(paths.baselinesDir, { recursive: true })
-  mkdirSync(paths.logsDir, { recursive: true })
-  mkdirSync(paths.runsLogDir, { recursive: true })
+  mkdirSync(paths.homeDir, { recursive: true, mode: 0o700 })
+  mkdirSync(paths.workflowsDir, { recursive: true, mode: 0o700 })
+  mkdirSync(paths.baselinesDir, { recursive: true, mode: 0o700 })
+  mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 })
+  mkdirSync(paths.runsLogDir, { recursive: true, mode: 0o700 })
 }
 
 export function expandTilde(filePath: string): string {
@@ -50,6 +50,7 @@ export function expandTilde(filePath: string): string {
 export function buildDefaultConfig(vaultPath?: string): AetherConfig {
   const defaultVaultRoot = expandTilde(vaultPath || join(resolveAetherPaths().homeDir, 'vault'))
   return {
+    permissions: PermissionsSchema.parse({}),
     server: {
       host: '127.0.0.1',
       port: Number(process.env.AETHER_PORT || 7520),
@@ -93,7 +94,7 @@ export async function loadOrCreateConfig(
   ensureAetherDirs(paths)
   if (!existsSync(paths.configPath)) {
     const cfg = buildDefaultConfig(vaultOverride || join(paths.homeDir, 'vault'))
-    if (!vaultOverride) mkdirSync(cfg.vaults[0].root_path, { recursive: true })
+    if (!vaultOverride) mkdirSync(cfg.vaults[0].root_path, { recursive: true, mode: 0o700 })
     await writeQueue.atomicWriteFile(paths.configPath, YAML.stringify(cfg))
     return cfg
   }
@@ -109,5 +110,7 @@ export async function loadOrCreateConfig(
     ...archive,
     dir: expandTilde(archive.dir),
   }))
+  validated.permissions.check_roots = validated.permissions.check_roots.map(expandTilde)
+  for (const cmd of Object.values(validated.permissions.check_commands)) cmd.cwd = expandTilde(cmd.cwd)
   return validated
 }

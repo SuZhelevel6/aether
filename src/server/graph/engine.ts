@@ -3,6 +3,7 @@ import type {
   BaselineRecord,
   DecisionTicket,
   PendingDecision,
+  Permissions,
   StepBinding,
   SubItemResult,
   SynthesizedBrief,
@@ -19,7 +20,7 @@ import { genId, nowIso } from '../db/store.js'
 import { type EvaluatedCheck, runNodeArtifactChecks, validateFanoutSubItems, isNonEmptyValue } from './checker.js'
 import { assertExecutableWorkflow } from './validation.js'
 import { captureShadowGitSnapshot } from './git-snapshot.js'
-import { synthesizeNodeBrief } from './synthesizer.js'
+import { synthesizeFreeformBrief, synthesizeNodeBrief } from './synthesizer.js'
 
 export interface StepDoneOutcome {
   status: 'advanced' | 'completed' | 'check_failed' | 'fanout_invalid' | 'needs_you'
@@ -41,6 +42,7 @@ export interface StepCommand extends StepBinding {
 }
 
 interface Submission {
+  actor: Actor | 'agent'
   params: StepCommand
   task: TaskRecord
   workflow: WorkflowRecord | null
@@ -80,9 +82,10 @@ function selectEdge(wf: WorkflowDef, nodeId: string, outcome?: string): Workflow
 export class WorkflowEngine {
   constructor(
     private readonly store: AetherStore,
-    private readonly baseUrl: string,
+    public baseUrl: string,
     private readonly onTaskUpdated?: (task: TaskRecord, eventSeq: number) => void,
     private readonly onHeadlessResumeReady?: (task: TaskRecord) => void,
+    private readonly permissions?: Permissions,
   ) {}
 
   startTask(params: {
@@ -94,6 +97,7 @@ export class WorkflowEngine {
     policy?: TaskPolicy
     source?: string
   }): { task: TaskRecord; brief?: SynthesizedBrief; gated?: boolean; approvalUrl?: string } {
+    if (params.baselineId && !this.store.getBaseline(params.baselineId)) throw new CommandError('BASELINE_MISSING', '项目设置不存在。', 400)
     const now = nowIso()
     const taskId = genId('tsk')
     const dependsOn = params.dependsOn ?? []
@@ -127,7 +131,7 @@ export class WorkflowEngine {
         'agent',
       )
       this.onTaskUpdated?.(task, eventSeq)
-      return { task }
+      return { task, brief: status === 'running' ? synthesizeFreeformBrief(this.store, task) : undefined }
     }
 
     const wfRec = this.store.getWorkflow(params.workflowId)
@@ -256,12 +260,10 @@ export class WorkflowEngine {
 
     if (task.status !== 'ready' && task.status !== 'running') return { task }
 
-    if (task.mode !== 'workflow' || !task.workflow_id || !task.current_node_id) {
-      return { task }
-    }
+    if (task.mode === 'freeform') return { task, brief: synthesizeFreeformBrief(this.store, task) }
 
-    const wf = this.store.getWorkflow(task.workflow_id)?.parsed
-    if (!wf) throw new Error(`任务关联的母图已不存在: ${task.workflow_id}`)
+    const wf = this.store.taskWorkflow(task)?.parsed
+    if (!wf) throw new CommandError('MIGRATION_REQUIRED', '原任务缺少流程版本，请在工作台审阅后重新绑定。')
     const node = wf.nodes.find((n) => n.id === task!.current_node_id)
     if (!node) throw new Error(`当前节点不存在: ${task.current_node_id}`)
     const bl = task.baseline_id ? this.store.getBaseline(task.baseline_id)?.merged : null
@@ -315,6 +317,11 @@ export class WorkflowEngine {
   // A previously accepted grant is valid only for this node, this attempt
   // and these project/workflow definitions. A hot reload cannot broaden it.
   private checkWriteGrant(task: TaskRecord, node: WorkflowNodeDef): void {
+    const live = task.workflow_id ? this.store.getWorkflow(task.workflow_id)?.parsed.nodes.find(n => n.id === node.id) : null
+    if (live && ((node.permission !== 'mutating' && live.permission === 'mutating') ||
+        (node.guard.checkpoint !== 'human' && live.guard.checkpoint === 'human'))) {
+      throw new CommandError('REVIEW_REQUIRED', '当前模板收紧了权限，请先在工作台核对并切换版本。')
+    }
     if (task.policy !== 'non_destructive' || node.permission !== 'mutating') return
     const approval = this.store.listTaskEvents(task.id).findLast(e =>
       e.event_type === 'human_approved' && e.node_id === node.id && e.payload.decision === 'write' &&
@@ -331,7 +338,7 @@ export class WorkflowEngine {
     if (!progress.nextAttempt || task.policy !== 'non_destructive' || !task.workflow_id ||
         (progress.status !== 'ready' && progress.status !== 'running')) return progress
     const target = progress.currentNodeId ?? task.current_node_id
-    const node = this.store.getWorkflow(task.workflow_id)?.parsed.nodes.find(n => n.id === target)
+    const node = this.store.taskWorkflow(task)?.parsed.nodes.find(n => n.id === target)
     if (node?.permission !== 'mutating') return progress
     return {
       ...progress, status: 'needs_you', waitReason: 'non_destructive_mutating_node:' + target,
@@ -401,8 +408,8 @@ export class WorkflowEngine {
     return { ...next, status: approved ? 'ready' : 'running', waitReason: null }
   }
 
-  completeStep(params: StepCommand): StepDoneOutcome {
-    const request = new CommandRequest(this.store, params.taskId, params.request_id, { operation: 'step', params })
+  completeStep(params: StepCommand, actor: Actor | 'agent' = 'agent'): StepDoneOutcome {
+    const request = new CommandRequest(this.store, params.taskId, params.request_id, { operation: 'step', actor, params })
     const previous = request.replay<StepDoneOutcome>()
     if (previous) return previous
     const task = this.readTask(params.taskId)
@@ -411,7 +418,7 @@ export class WorkflowEngine {
     }
     requireActive(task)
     if (!params.summary?.trim()) throw new CommandError('INVALID_SUMMARY', '请提交本步结论。', 422)
-    const workflow = task.workflow_id ? this.store.getWorkflow(task.workflow_id) : null
+    const workflow = this.store.taskWorkflow(task)
     const wf = workflow?.parsed
     if (wf) assertExecutableWorkflow(wf)
     const node = wf?.nodes.find(n => n.id === task.current_node_id)
@@ -420,6 +427,9 @@ export class WorkflowEngine {
     if (task.baseline_id && !baseline) throw new CommandError('BASELINE_MISSING', '项目设置已不可用。')
 
     if (node) this.checkWriteGrant(task, node)
+    if (this.getNextBrief(task.id).brief?.blocked) {
+      throw new CommandError('BRIEF_TOO_LARGE', '必要约束无法完整显示，暂停执行。')
+    }
     const draft: Record<string, unknown> = {
       ...params.outputs,
       ...(params.subItems ? { sub_items: params.subItems } : {}),
@@ -442,7 +452,7 @@ export class WorkflowEngine {
       if (raced) return raced
     }
     try {
-      return this.recordSubmission(request, { params, task, workflow, baseline, edge, draft, fanout, external })
+      return this.recordSubmission(request, { actor, params, task, workflow, baseline, edge, draft, fanout, external })
     } catch (err) {
       if (external) this.interruptCheck(task.id, request.id)
       throw err
@@ -458,7 +468,7 @@ export class WorkflowEngine {
     const context = { inputs: task.inputs, baseline: baseline?.merged ?? null, out: task.outputs }
     if (node && valid) {
       const out = { ...task.outputs, [node.id]: draft }
-      checks.push(...this.store.redactor.redactValue(runNodeArtifactChecks(node.guard.checks, { ...context, out })))
+      checks.push(...this.store.redactor.redactValue(runNodeArtifactChecks(node.guard.checks, { ...context, out }, this.permissions)))
     }
     const failed = checks.filter(c => c.status !== 'pass')
     let eventSeq = 0
@@ -468,7 +478,7 @@ export class WorkflowEngine {
         if (replay) return replay
         request.reserve()
       }
-      if (this.store.getWorkflow(task.workflow_id ?? '')?.file_hash !== workflow?.file_hash ||
+      if (this.store.taskWorkflow(task)?.file_hash !== workflow?.file_hash ||
           this.store.getBaseline(task.baseline_id ?? '')?.file_hash !== baseline?.file_hash) {
         throw new CommandError('CONTEXT_CHANGED', '执行期间配置发生变化，请重新核对。')
       }
@@ -503,7 +513,7 @@ export class WorkflowEngine {
           to_node: edge?.to, checks, error, ...(accepted ? { accepted: draft } : { draft }),
           evidence: error ? 'failed' : checks.length ? 'checked' : 'reported',
         },
-        checkResults: checks.map(c => ({ ...c, nodeId: node!.id })), actor: 'agent',
+        checkResults: checks.map(c => ({ ...c, nodeId: node!.id })), actor: submission.actor,
       })
       eventSeq = seq
       const response: StepDoneOutcome = {
@@ -535,7 +545,7 @@ export class WorkflowEngine {
     return result
   }
 
-  addNote(params: { taskId: string; text: string; abandoned?: boolean; markBlocked?: boolean; blockedReason?: string }): TaskRecord {
+  addNote(params: { taskId: string; text: string; abandoned?: boolean; markBlocked?: boolean; blockedReason?: string }, actor: Actor | 'agent' = 'agent'): TaskRecord {
     const task = this.readTask(params.taskId)
     requireActive(task)
     if (params.markBlocked && this.store.db.prepare('SELECT 1 FROM command_receipts WHERE subject = ? AND response_json IS NULL').get(task.id)) {
@@ -545,12 +555,52 @@ export class WorkflowEngine {
     const eventSeq = params.markBlocked
       ? this.store.transitionTaskAtomically({
           taskId: task.id, expectedRevision: task.revision, status: 'blocked', pending: { kind: 'unblock' },
-          waitReason: params.blockedReason || params.text, eventType: 'note_added', eventPayload: payload, actor: 'agent',
+          waitReason: params.blockedReason || params.text, eventType: 'note_added', eventPayload: payload, actor,
         }).eventSeq
       : this.store.appendTaskEvent(task.id, task.current_node_id, 'note_added', payload)
     const latest = this.readTask(task.id)
     this.onTaskUpdated?.(latest, eventSeq)
     return latest
+  }
+
+  // A migration is deliberately a reviewed restart, never a guessed node mapping.
+  migrate(task: TaskRecord, actor: Actor, requestId?: string) {
+    if (!task.workflow_id || !['running', 'ready', 'needs_you'].includes(task.status)) {
+      throw new CommandError('INVALID_MIGRATION', '当前任务不能迁移。')
+    }
+    const live = this.store.getWorkflow(task.workflow_id)
+    if (!live) throw new CommandError('MISSING_TEMPLATE', '当前模板不存在。')
+    assertExecutableWorkflow(live.parsed)
+    const entry = live.parsed.nodes.find(n => n.id === live.parsed.entry_node)!
+    const missing = live.parsed.inputs.filter(i => i.required && !task.inputs[i.key] && !i.default)
+    if (missing.length) throw new Error('新版本需要额外输入，请另建任务。')
+    const inputs = Object.fromEntries(live.parsed.inputs.map(input =>
+      [input.key, task.inputs[input.key] ?? input.default ?? '']))
+    const binding = { operation: 'migrate', task, target: this.versions(task) }
+    if (!requestId) return {
+      request_id: issueReview(this.store, task.id, binding), entry: entry.name,
+      invalidate: Object.keys(task.outputs), checks: this.store.listTaskCheckResults(task.id).length,
+      steps: live.parsed.nodes.map(n => n.name), permission: entry.permission,
+    }
+    const updated = this.store.tx(() => {
+      requireReview(this.store, task.id, requestId, binding)
+      if (this.store.db.prepare('SELECT 1 FROM command_receipts WHERE subject=? AND response_json IS NULL').get(task.id)) {
+        throw new CommandError('IN_PROGRESS', '存在未完成操作。')
+      }
+      this.store.pinWorkflow(task.id, live, task.baseline_id)
+      const gate = task.policy === 'non_destructive' && entry.permission === 'mutating'
+      const result = this.store.transitionTaskAtomically({
+        taskId: task.id, expectedRevision: task.revision, nextAttempt: true, currentNodeId: entry.id,
+        waitReason: gate ? 'non_destructive_mutating_node:' + entry.id : null,
+        pending: gate ? { kind: 'write', ...binding.target } : null, status: gate ? 'needs_you' : 'ready',
+        inputs, outputs: {}, visitCounts: { nodes: { [entry.id]: gate ? 0 : 1 }, edges: {} },
+        actor, eventType: 'workflow_migrated', eventPayload: { from: task.current_node_id, to: entry.id, previous: task.outputs },
+      })
+      this.store.db.prepare('DELETE FROM review_tickets WHERE subject=?').run(task.id)
+      return result
+    })
+    this.onTaskUpdated?.(updated.task, updated.eventSeq)
+    return { task: updated.task }
   }
 
   reviewTask(task: TaskRecord): DecisionTicket {
@@ -608,7 +658,7 @@ export class WorkflowEngine {
           ? { status: 'cancelled', waitReason: null }
           : { status: 'ready', waitReason: null, nextAttempt: true }
       } else if (gate.kind === 'checkpoint' || gate.kind === 'loop') {
-        const wf = this.store.getWorkflow(task.workflow_id!)?.parsed
+        const wf = this.store.taskWorkflow(task)?.parsed
         const node = wf?.nodes.find(n => n.id === task.current_node_id)
         if (!wf || !node) throw new CommandError('INVALID_WORKFLOW', '审批节点不存在。')
         const edge = selectEdge(wf, node.id, gate.outcome)
@@ -644,7 +694,7 @@ export class WorkflowEngine {
     const next = decision.task
     this.onTaskUpdated?.(next, eventSeq)
     if (action !== 'reject' && next.status === 'ready') {
-      const node = next.workflow_id ? this.store.getWorkflow(next.workflow_id)?.parsed.nodes.find(n => n.id === next.current_node_id) : null
+      const node = next.workflow_id ? this.store.taskWorkflow(next)?.parsed.nodes.find(n => n.id === next.current_node_id) : null
       const baseline = next.baseline_id ? this.store.getBaseline(next.baseline_id)?.merged ?? null : null
       if (node) this.maybeCaptureMutatingSnapshot(next, node, baseline, 'before')
       if (next.source.startsWith('cron:') || next.source.startsWith('headless:')) this.onHeadlessResumeReady?.(next)

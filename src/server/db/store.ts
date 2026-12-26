@@ -22,7 +22,8 @@ import type {
   WorkflowRecord,
 } from '../../shared/types.js'
 import { SecretRedactor } from '../security/redactor.js'
-import { CommandError } from './requests.js'
+import { CommandError, fingerprint } from './requests.js'
+import { MemoryLedger } from '../vault/memory.js'
 import { SCHEMA_SQL } from './schema.js'
 
 export function genId(prefix: string): string {
@@ -36,6 +37,7 @@ export function nowIso(): string {
 export class AetherStore {
   readonly db: DatabaseSync
   readonly redactor: SecretRedactor
+  readonly memory = new MemoryLedger(this)
   private inTx = false
 
   constructor(dbPath: string, redactor: SecretRedactor = new SecretRedactor()) {
@@ -432,6 +434,7 @@ export class AetherStore {
   }
 
   listKbChunksByDoc(docId: string): KbChunkRecord[] {
+    if (!this.memory.allowed(docId)) return []
     const rows = this.db
       .prepare(
         `SELECT c.*, d.vault_id, d.rel_path
@@ -467,7 +470,7 @@ export class AetherStore {
         )
         .get(id, `%:${id}`) as Record<string, unknown> | undefined
     }
-    return row ? this.mapChunkRow(row) : null
+    return row && this.memory.allowed(String(row.doc_id)) ? this.mapChunkRow(row) : null
   }
 
   findLinkedChunks(refs: Array<{ ref?: string; tag?: string }>): KbChunkRecord[] {
@@ -496,11 +499,11 @@ export class AetherStore {
             `SELECT c.*, d.vault_id, d.rel_path
              FROM kb_chunks c
              JOIN kb_documents d ON d.doc_id = c.doc_id
-             WHERE d.tags_json LIKE ? AND c.level = 2
+             WHERE EXISTS (SELECT 1 FROM json_each(d.tags_json) WHERE value = ?) AND c.level = 2
              ORDER BY d.rel_path ASC, c.start_line ASC
              LIMIT 20`,
           )
-          .all(`%"${link.tag.replace(/"/g, '')}"%`) as Array<Record<string, unknown>>
+          .all(link.tag) as Array<Record<string, unknown>>
         for (const r of rows) {
           const mapped = this.mapChunkRow(r)
           results.set(mapped.chunk_id, mapped)
@@ -579,7 +582,7 @@ export class AetherStore {
       if (r.scope === 'global') return true
       if (r.scope === 'baseline') return Boolean(baselineId && r.baseline_id === baselineId)
       if (r.scope === 'workflow_node') {
-        if (r.workflow_id !== workflowId) return false
+        if (r.workflow_id !== workflowId || (r.baseline_id && r.baseline_id !== baselineId)) return false
         return !r.node_id || r.node_id === nodeId
       }
       return false
@@ -587,6 +590,40 @@ export class AetherStore {
   }
 
   // -------------------- Tasks, Events, Checks & Snapshots --------------------
+
+  pinWorkflow(taskId: string, workflow: WorkflowRecord, baselineId: string | null): void {
+    const hash = fingerprint(workflow.parsed)
+    this.db.prepare('INSERT OR IGNORE INTO workflow_versions(hash, definition) VALUES (?, ?)').run(
+      hash, JSON.stringify(workflow.parsed),
+    )
+    const baselineHash = baselineId ? this.getBaseline(baselineId)?.file_hash ?? null : null
+    this.db.prepare('INSERT OR REPLACE INTO task_versions(task_id, workflow_hash, baseline_hash) VALUES (?, ?, ?)')
+      .run(taskId, hash, baselineHash)
+  }
+
+  taskWorkflow(task: TaskRecord): WorkflowRecord | null {
+    if (!task.workflow_id) return null
+    const row = this.db.prepare(`SELECT v.definition, v.hash FROM task_versions t
+      JOIN workflow_versions v ON t.workflow_hash = v.hash WHERE t.task_id = ?`).get(task.id)
+    if (!row) return null
+    const parsed = JSON.parse(String(row.definition)) as WorkflowRecord['parsed']
+    return {
+      id: parsed.id, name: parsed.name, summary: parsed.summary, parsed, file_hash: String(row.hash),
+      file_path: '', raw_yaml: '', updated_at: task.created_at,
+    }
+  }
+
+  versionStatus(task: TaskRecord) {
+    const pinned = this.db.prepare('SELECT * FROM task_versions WHERE task_id = ?').get(task.id)
+    const live = task.workflow_id ? this.getWorkflow(task.workflow_id) : null
+    const hash = live ? fingerprint(live.parsed) : null
+    const currentBaseline = task.baseline_id ? this.getBaseline(task.baseline_id)?.file_hash : null
+    return {
+      pinned: pinned?.workflow_hash ?? null, current: hash,
+      missing: Boolean(task.workflow_id && !pinned), changed: Boolean(pinned && pinned.workflow_hash !== hash),
+      baseline_changed: Boolean(pinned && pinned.baseline_hash !== currentBaseline),
+    }
+  }
 
   createTaskWithEvent(
     task: Omit<TaskRecord, 'revision' | 'attempt' | 'pending'> & { pending?: PendingDecision | null },
@@ -621,6 +658,10 @@ export class AetherStore {
           task.updated_at,
         )
 
+      if (task.workflow_id) {
+        const wf = this.getWorkflow(task.workflow_id)
+        if (wf) this.pinWorkflow(task.id, wf, task.baseline_id)
+      }
       if (task.pending) {
         this.db.prepare('UPDATE tasks SET pending_json = ? WHERE id = ?').run(JSON.stringify(task.pending), task.id)
       }
@@ -636,6 +677,7 @@ export class AetherStore {
     taskId: string
     status: TaskStatus
     expectedRevision: number
+    inputs?: Record<string, string>
     pending?: PendingDecision | null
     nextAttempt?: boolean
     waitReason?: string | null
@@ -684,7 +726,7 @@ export class AetherStore {
            SET status = ?, revision = revision + 1, attempt = attempt + ?, pending_json = ?,
                wait_reason = ?,
                current_node_id = ?,
-               outputs_json = ?,
+               inputs_json = ?, outputs_json = ?,
                visit_counts_json = ?,
                updated_at = ?
            WHERE id = ? AND revision = ?`,
@@ -695,6 +737,7 @@ export class AetherStore {
           params.pending ? JSON.stringify(this.redactor.redactValue(params.pending)) : null,
           nextWaitReason,
           nextNode,
+          JSON.stringify(params.inputs ? this.redactor.redactValue(params.inputs) : existing.inputs),
           JSON.stringify(nextOutputs),
           JSON.stringify(nextVisits),
           now,
@@ -756,11 +799,11 @@ export class AetherStore {
         return dep?.status === 'completed'
       })
       if (allDone && t.wait_reason?.startsWith('depends_on:')) {
-        const workflow = t.workflow_id ? this.getWorkflow(t.workflow_id) : null
+        const workflow = this.taskWorkflow(t)
         const node = workflow?.parsed.nodes.find(n => n.id === t.current_node_id)
         const writeGate = t.policy === 'non_destructive' && node?.permission === 'mutating'
         const pending: PendingDecision | null = writeGate ? {
-          kind: 'write', workflow_hash: workflow!.file_hash,
+          kind: 'write', workflow_hash: this.getWorkflow(workflow!.id)?.file_hash ?? '',
           baseline_hash: t.baseline_id ? this.getBaseline(t.baseline_id)?.file_hash ?? null : null,
         } : null
         this.db.prepare(`UPDATE tasks SET status = ?, wait_reason = ?, pending_json = ?,
@@ -777,18 +820,24 @@ export class AetherStore {
     return r ? this.mapTaskRow(r) : null
   }
 
-  listTasks(opts?: { status?: TaskStatus; includeCompleted?: boolean }): TaskRecord[] {
+  completedSince(since: string): TaskRecord[] {
+    const rows = this.db.prepare("SELECT * FROM tasks WHERE status = 'completed' AND updated_at >= ? ORDER BY updated_at DESC, id")
+      .all(new Date(since).toISOString()) as Array<Record<string, unknown>>
+    return rows.map(row => this.mapTaskRow(row))
+  }
+
+  listTasks(opts?: { status?: TaskStatus; includeCompleted?: boolean; all?: boolean }): TaskRecord[] {
     let rows: Array<Record<string, unknown>>
     if (opts?.status) {
-      rows = this.db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC').all(opts.status) as Array<
+      rows = this.db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC, id').all(opts.status) as Array<
         Record<string, unknown>
       >
     } else if (opts?.includeCompleted === false) {
       rows = this.db
-        .prepare("SELECT * FROM tasks WHERE status NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC")
+        .prepare("SELECT * FROM tasks WHERE status NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC, id")
         .all() as Array<Record<string, unknown>>
     } else {
-      rows = this.db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 200').all() as Array<
+      rows = this.db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC, id' + (opts?.all ? '' : ' LIMIT 200')).all() as Array<
         Record<string, unknown>
       >
     }

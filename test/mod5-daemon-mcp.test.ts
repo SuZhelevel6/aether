@@ -1,3 +1,4 @@
+import { admin, mcp } from './local-client.js'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,20 +28,21 @@ test('HTTP and MCP only expose opted-in sessions and ignore previous on-disk ind
     mkdirSync(archives)
     writeFileSync(join(archives, 'example.jsonl'), JSON.stringify({ message: 'Example session '.repeat(6) }))
 
+    const aetherHome = tmp
     for (const enabled of [false, true, false]) {
       const session_archives = enabled ? [{ host: 'claude', dir: archives }] : []
       writeFileSync(paths.configPath, JSON.stringify({ session_archives }))
       daemon = await startAetherDaemon({ aetherHome: tmp, portOverride: 0, enableCron: false, enableWatchers: false })
-      const scan = await fetch(`${daemon.baseUrl}/api/assets/scan`, { method: 'POST', headers: { 'x-aether-web': '1' } })
+      const scan = await fetch(`${daemon.baseUrl}/api/assets/scan`, { method: 'POST', headers: { ...admin(aetherHome) } })
       assert.deepEqual(await scan.json(), { logs_indexed: 0, sessions_indexed: Number(enabled) })
-      const api = await fetch(`${daemon.baseUrl}/api/assets/sessions`)
+      const api = await fetch(`${daemon.baseUrl}/api/assets/sessions`, { headers: admin(aetherHome) })
       const sessions = (await api.json() as { items: unknown[] }).items
       assert.equal(sessions.length, Number(enabled))
       assert.deepEqual(daemon.store.queryAssetLogs(), [])
 
       const client = new Client({ name: 'session-test', version: '1.0.0' })
       try {
-        await client.connect(new StreamableHTTPClientTransport(new URL(`${daemon.baseUrl}/mcp`)))
+        await client.connect(new StreamableHTTPClientTransport(new URL(`${daemon.baseUrl}/mcp`), mcp(aetherHome)))
         const result = await client.callTool({
           name: 'aether_asset_query',
           arguments: { asset_type: 'session_archive', refresh: true },
@@ -89,7 +91,7 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
     })
 
     // 1. Verify /api/overview
-    const ovRes = await fetch(`${daemon.baseUrl}/api/overview`)
+    const ovRes = await fetch(`${daemon.baseUrl}/api/overview`, { headers: admin(aetherHome) })
     assert.equal(ovRes.status, 200)
     const ov = (await ovRes.json()) as { counts: Record<string, number> }
     assert.equal(ov.counts.workflows, 2)
@@ -101,7 +103,7 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
 
     // 3. Connect real MCP SDK Client over Streamable HTTP (/mcp)
     const mcpClient = new Client({ name: 'test-host', version: '1.0.0' })
-    const transport = new StreamableHTTPClientTransport(new URL(`${daemon.baseUrl}/mcp`))
+    const transport = new StreamableHTTPClientTransport(new URL(`${daemon.baseUrl}/mcp`), mcp(aetherHome))
     await mcpClient.connect(transport)
 
     const toolsList = await mcpClient.listTools()
@@ -182,11 +184,11 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
     const step2Json = JSON.parse((step2Res.content as Array<{ text: string }>)[0].text) as { result: string }
     assert.equal(step2Json.result, 'needs_you')
 
-    const detail = await fetch(daemon.baseUrl + '/api/tasks/' + startMeta.task_id, { headers: { 'x-aether-web': '1' } })
+    const detail = await fetch(daemon.baseUrl + '/api/tasks/' + startMeta.task_id, { headers: { ...admin(aetherHome) } })
     const { decision } = await detail.json() as { decision: Record<string, unknown> }
     const approveHttp = await fetch(`${daemon.baseUrl}/api/tasks/${startMeta.task_id}/approve`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-aether-web': '1' },
+      headers: { 'content-type': 'application/json', ...admin(aetherHome) },
       body: JSON.stringify({ ...decision, note: 'Approved from web test' }),
     })
     assert.equal(approveHttp.status, 200)
@@ -203,11 +205,11 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
     assert.equal(smartParsed.label, '提交检查')
     assert.ok(smartParsed.value.includes('高内聚/低耦合'))
 
-    const blListRes = await (await fetch(`${daemon.baseUrl}/api/baselines`)).json()
+    const blListRes = await (await fetch(`${daemon.baseUrl}/api/baselines`, { headers: admin(aetherHome) })).json()
     const demoBl = blListRes.baselines.find((b: { id: string }) => b.id === 'demo')
     const putBlRes = await fetch(`${daemon.baseUrl}/api/baselines/demo`, {
       method: 'PUT',
-      headers: { 'content-type': 'application/json', 'x-aether-web': '1' },
+      headers: { 'content-type': 'application/json', ...admin(aetherHome) },
       body: JSON.stringify({
         parsed: {
           ...demoBl.merged,
@@ -222,7 +224,7 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
 
     const previewNodeRes = await fetch(`${daemon.baseUrl}/api/workflows/wf_review/preview-node`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...admin(aetherHome) },
       body: JSON.stringify({ node_id: 'n_check', baseline_id: 'demo' }),
     })
     const previewBrief = ((await previewNodeRes.json()) as { brief: { markdown: string } }).brief

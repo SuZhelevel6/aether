@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +9,7 @@ import type { DecisionTicket, TaskRecord } from '../shared/types.js'
 import { ensureAetherDirs, loadOrCreateConfig, resolveAetherPaths } from './config.js'
 import { REPO_ROOT, seedDefaultConfigsIfEmpty, startAetherDaemon } from './daemon.js'
 import { ensureDaemonRunningWithLock, runStdioMcpProxy } from './mcp/stdio-proxy.js'
+import { localKey, assertLoopback } from './security/access.js'
 import { BACKUP_RETENTION_MS } from './vault/writeback.js'
 import { SerialWriteQueue } from './sync/write-queue.js'
 
@@ -31,7 +32,9 @@ async function callLocalApi(
     headers: {
       'content-type': 'application/json',
       'x-aether-cli': '1',
+      authorization: 'Bearer ' + localKey(resolveAetherPaths(parseFlag(process.argv.slice(3), '--home')).homeDir, 'cli'),
     },
+    redirect: 'error',
     body: body ? JSON.stringify(body) : undefined,
   })
   const json = (await res.json()) as Record<string, unknown>
@@ -86,7 +89,40 @@ function writeMacLaunchAgent(paths: ReturnType<typeof resolveAetherPaths>): stri
 
 async function main(): Promise<void> {
   const [, , subcmd = 'help', ...rest] = process.argv
+  if (subcmd === 'demo') {
+    const dir = mkdtempSync(join(tmpdir(), 'aether-demo-'))
+    try {
+      const demo = await startAetherDaemon({
+        aetherHome: dir, portOverride: 0, enableCron: false, enableInitialAssetScan: false, enableWatchers: false,
+      })
+      console.log('一次性本机演示入口（2 分钟内有效），请勿分享')
+      console.log(demo.baseUrl + '/#pair=' + demo.issuePairing())
+      console.log('Ctrl+C 退出并清理临时数据。')
+      await new Promise<void>(done => {
+        process.once('SIGINT', () => done())
+        process.once('SIGTERM', () => done())
+      })
+      await demo.shutdown()
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+    return
+  }
   const paths = resolveAetherPaths(parseFlag(rest, '--home'))
+  if (subcmd === 'doctor') {
+    const db = new DatabaseSync(':memory:')
+    try {
+      db.exec("CREATE VIRTUAL TABLE probe USING fts5(content, tokenize='unicode61')")
+      const report = {
+        node: process.versions.node, platform: process.platform, architecture: process.arch,
+        sqlite: db.prepare('SELECT sqlite_version() AS v').get()?.v, fts5: true,
+        dashboard: existsSync(join(REPO_ROOT, 'dist/web/index.html')),
+        templates: existsSync(join(REPO_ROOT, 'seeds/workflows/wf_review.yaml')),
+        initialized: existsSync(paths.configPath),
+      }
+      console.log(JSON.stringify(report, null, 2))
+      if (!report.dashboard || !report.templates) process.exitCode = 1
+    } finally { db.close() }
+    return
+  }
   if (subcmd === 'backup') {
     const out = parseFlag(rest, '--out')
     if (!rest[0]?.startsWith('prop_') || !out) throw new Error('用法: aether backup <prop_id> --out <新文件>')
@@ -101,10 +137,14 @@ async function main(): Promise<void> {
     } finally { db.close() }
     return
   }
+  if (subcmd === 'help' || subcmd === '--help' || subcmd === '-h') return help()
   ensureAetherDirs(paths)
   const writeQueue = new SerialWriteQueue()
   const config = await loadOrCreateConfig(paths, writeQueue, parseFlag(rest, '--vault'))
-  const baseUrl = `http://${config.server.host}:${config.server.port}`
+  assertLoopback(config.server.host)
+  const port = Number(parseFlag(rest, '--port') ?? config.server.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('端口应在 1 到 65535 之间。')
+  const baseUrl = 'http://' + config.server.host + ':' + port
 
   if (subcmd === 'serve') {
     const daemon = await startAetherDaemon({
@@ -112,6 +152,7 @@ async function main(): Promise<void> {
       portOverride: parseFlag(rest, '--port') ? Number(parseFlag(rest, '--port')) : undefined,
     })
     console.log(`[aetherd] Listening on ${daemon.baseUrl} (AETHER_HOME=${paths.homeDir})`)
+    if (process.stdout.isTTY) console.log('工作台一次性入口（2 分钟）', daemon.baseUrl + '/#pair=' + daemon.issuePairing())
     const onSignal = () => {
       void daemon.shutdown().then(() => process.exit(0))
     }
@@ -127,7 +168,7 @@ async function main(): Promise<void> {
 
   if (subcmd === 'init') {
     seedDefaultConfigsIfEmpty(paths.workflowsDir, paths.baselinesDir)
-    const noLaunchd = rest.includes('--no-launchd')
+    const noLaunchd = !rest.includes('--launchd') || rest.includes('--no-launchd')
     let plistPath: string | null = null
     if (!noLaunchd) {
       plistPath = writeMacLaunchAgent(paths)
@@ -149,7 +190,22 @@ async function main(): Promise<void> {
     console.log(`  数据目录 : ${paths.homeDir}`)
     console.log(`  工作台   : ${baseUrl}`)
     console.log(`  知识库   : ${config.vaults.map((v) => v.root_path).join(', ')}`)
+    console.log('运行 aether pair 获取一次性工作台链接。')
     if (plistPath) console.log(`  自启服务 : ${plistPath}`)
+    return
+  }
+
+  if (subcmd === 'pair') {
+    await ensureDaemonRunningWithLock({ paths, baseUrl })
+    const { code } = await callLocalApi(baseUrl, 'POST', '/api/pair')
+    console.log('配对入口仅可使用一次（2 分钟内有效），请勿分享。')
+    console.log(baseUrl + '/#pair=' + code)
+    return
+  }
+
+  if (subcmd === 'stop') {
+    await callLocalApi(baseUrl, 'POST', '/api/shutdown')
+    console.log('已请求停止本机服务。')
     return
   }
 
@@ -171,47 +227,51 @@ async function main(): Promise<void> {
     return
   }
 
-  if (subcmd === 'connect') {
+  if (subcmd === 'connect' || subcmd === 'disconnect') {
     const target = rest[0]
+    const remove = subcmd === 'disconnect'
+    const preview = !rest.includes('--apply')
+    const entry = join(REPO_ROOT, 'dist/server/cli.js')
     if (target === 'cursor') {
-      const mcpJsonPath = join(homedir(), '.cursor', 'mcp.json')
-      mkdirSync(dirname(mcpJsonPath), { recursive: true })
-      let current: { mcpServers?: Record<string, unknown> } = { mcpServers: {} }
-      if (existsSync(mcpJsonPath)) {
-        try {
-          current = JSON.parse(readFileSync(mcpJsonPath, 'utf8'))
-        } catch {
-          current = { mcpServers: {} }
-        }
+      const path = join(homedir(), '.cursor', 'mcp.json')
+      const current = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
+      if (!current || typeof current !== 'object' || Array.isArray(current)) throw new Error('无法解析 Cursor 配置。')
+      current.mcpServers ??= {}
+      if (typeof current.mcpServers !== 'object' || Array.isArray(current.mcpServers)) throw new Error('现有配置无效。')
+      const spec = { command: process.execPath, args: [entry, 'mcp', '--home', paths.homeDir] }
+      const existing = current.mcpServers.aether
+      if (existing && JSON.stringify(existing) !== JSON.stringify(spec)) throw new Error('已有不同的 aether 配置，请先核对。')
+      if (preview) {
+        console.log('预览，未修改宿主。确认后追加 --apply。', remove ? '移除 aether' : JSON.stringify(spec, null, 2))
+        return
       }
-      current.mcpServers = current.mcpServers ?? {}
-      const builtCli = join(REPO_ROOT, 'dist', 'server', 'cli.js')
-      current.mcpServers.aether = existsSync(builtCli)
-        ? {
-            command: process.execPath,
-            args: [builtCli, 'mcp'],
-          }
-        : {
-            url: `${baseUrl}/mcp`,
-          }
-      writeFileSync(mcpJsonPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8')
-      console.log(`已将 Aether 注入 Cursor MCP 配置: ${mcpJsonPath}`)
+      if (remove) delete current.mcpServers.aether
+      else current.mcpServers.aether = spec
+      if ((remove && !existing) || (!remove && existing)) return
+      await writeQueue.atomicWriteFile(path, JSON.stringify(current, null, 2) + '\n', 0o600)
+      console.log('已更新 Cursor 中的 aether 条目。')
       return
     }
-
     if (target === 'dsh') {
       const profile = parseFlag(rest, '--profile') ?? 'default'
-      const dshDir = join(homedir(), '.dsh', 'profiles', profile)
-      mkdirSync(dshDir, { recursive: true })
-      const overlayPath = join(dshDir, 'aether.overlay.yml')
-      const pluginDir = join(REPO_ROOT, 'plugins', 'dsh-plugin')
-      const overlayYaml = `# Generated by aether connect dsh\n- insert:\n    - id: aether\n      name: "${pluginDir}"\n      config:\n        endpoint: "${baseUrl}"\n`
-      writeFileSync(overlayPath, overlayYaml, 'utf8')
-      console.log(`已写入 DSH Cordis 插件配置层: ${overlayPath}`)
+      if (!/^[\w-]+$/.test(profile)) throw new Error('无效的 profile。')
+      const overlay = join(homedir(), '.dsh', 'profiles', profile, 'aether.overlay.yml')
+      const plugin = join(REPO_ROOT, 'plugins', 'dsh-plugin')
+      const text = '# Aether managed overlay\n- insert:\n    - id: aether\n      name: ' + JSON.stringify(plugin) +
+        '\n      config:\n        endpoint: ' + JSON.stringify(baseUrl) + '\n        tokenFile: ' +
+        JSON.stringify(join(paths.homeDir, '.access-mcp')) + '\n'
+      if (existsSync(overlay) && readFileSync(overlay, 'utf8') !== text) throw new Error('已有其他内容，保留原配置。')
+      if (preview) { console.log('预览，确认后追加 --apply。', remove ? '移除 Aether 配置层' : text); return }
+      if (remove) rmSync(overlay, { force: true })
+      else {
+        if (!existsSync(join(plugin, 'dist/index.js'))) throw new Error('缺少 DSH 插件构建产物。')
+        localKey(paths.homeDir, 'mcp')
+        await writeQueue.atomicWriteFile(overlay, text, 0o600)
+      }
+      console.log('已更新 DSH 配置层。')
       return
     }
-
-    throw new Error(`未知宿主目标 "${target ?? ''}"，支持: aether connect cursor | aether connect dsh`)
+    throw new Error('支持 cursor 或 dsh。')
   }
 
   if (subcmd === 'approve' || subcmd === 'reject' || subcmd === 'unblock') {
@@ -263,14 +323,21 @@ async function main(): Promise<void> {
     return
   }
 
+  throw new Error('未知命令，请运行 aether help。')
+}
+
+function help() {
   console.log(`Aether CLI v1.0.0 — 个人研发跨宿主流程编排与知识进化引擎
 用法:
-  aether init [--vault <path>]       初始化配置、种子母图并启动后台守护进程
+  aether demo                       临时演示，退出时清理
+  aether doctor                     输出不含本地路径与正文的环境诊断
+  aether stop                       停止服务
+  aether pair                       获取工作台一次性配对链接\n  aether init [--vault <path>] [--launchd]       初始化配置、种子母图并启动后台守护进程
   aether serve [--port 7520]         前台运行 aetherd 守护进程
   aether status                      查看守护进程、任务队列与知识库状态
   aether mcp                         启动薄 stdio MCP 桥接代理（自动按需唤醒守护进程）
-  aether connect cursor              一键配置 ~/.cursor/mcp.json
-  aether connect dsh [--profile ..]  一键生成 DeepSeek Harness 插件配置
+  aether connect cursor|dsh [--apply]    预览连接配置，确认后写入
+  aether disconnect cursor|dsh [--apply] 预览移除配置，确认后移除
   aether approve <tsk_id | prop_id>  查看审批依据，按返回的审阅参数确认
   aether reject <id> --reason "..."  查看打回对象，按返回的审阅参数确认
   aether unblock <tsk_id>            审阅并解除外部条件阻塞
