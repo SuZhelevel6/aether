@@ -64,6 +64,7 @@ export function buildDefaultConfig(vaultPath?: string): AetherConfig {
       },
     ],
     session_archives: [],
+    writeback_mode: 'reviewed',
     headless_runners: {
       default: 'claude',
       runners: {

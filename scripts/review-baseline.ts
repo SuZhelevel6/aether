@@ -1,8 +1,10 @@
 // Run with node --import tsx scripts/review-baseline.ts. This reports observations,
 // not assertions that the current behavior is desirable. All inputs are synthetic.
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { CommandError } from '../src/server/db/requests.js'
 import { AetherStore, nowIso } from '../src/server/db/store.js'
 import { WorkflowEngine } from '../src/server/graph/engine.js'
 import { SerialWriteQueue, sha256Text } from '../src/server/sync/write-queue.js'
@@ -27,22 +29,34 @@ function register(id: string, nodes: unknown[], edges: WorkflowDef['edges']) {
 const start = (workflowId?: string, dependsOn?: string[]) =>
   engine.startTask({ title: 'Review', workflowId, dependsOn }).task
 
+function binding(taskId: string) {
+  const task = store.getTask(taskId)!
+  return { taskId, request_id: randomUUID(), expected_revision: task.revision, node_id: task.current_node_id, attempt: task.attempt }
+}
+
+function observe(fn: () => unknown) {
+  try { return fn() } catch (err) {
+    if (err instanceof CommandError) return err.code
+    throw err
+  }
+}
+
 try {
   const a = { id: 'a', name: 'Collect', action: 'Collect evidence', outputs: ['links'] }
   const b = { id: 'b', name: 'Review', action: 'Review evidence', guard: { checkpoint: 'human' } }
   const edges = [{ from: 'a', to: 'b' }]
   register('review', [a, b], edges)
 
-  const request = { taskId: start('review').id, summary: 'Collected', outputs: { links: ['sample'] } }
+  const request = { ...binding(start('review').id), summary: 'Collected', outputs: { links: ['sample'] } }
   observed.repeatedSubmit = [1, 2].map(() => {
     const result = engine.completeStep(request)
     return [result.status, result.task.current_node_id]
   })
 
   const task = start('review')
-  observed.missingDeclaredOutput = engine.completeStep({ taskId: task.id, summary: 'No links' }).status
+  observed.missingDeclaredOutput = observe(() => engine.completeStep({ ...binding(task.id), summary: 'No links' }).status)
   const wait = start('review', [start().id])
-  observed.dependency = [wait.status, engine.completeStep({ taskId: wait.id, summary: 'Early' }).status]
+  observed.dependency = [wait.status, observe(() => engine.completeStep({ ...binding(wait.id), summary: 'Early' }).status)]
 
   const free = start()
   engine.addNote({ taskId: free.id, text: 'Return here' })
@@ -56,21 +70,21 @@ try {
   register('branch', [a, b, { ...b, id: 'c' }], [
     { from: 'a', to: 'b', when: 'accept' }, { from: 'a', to: 'c', when: 'revise' },
   ])
-  observed.unknownOutcomeTarget = engine.completeStep({
-    taskId: start('branch').id, summary: 'Unknown', outcome: 'undecided',
-  }).task.current_node_id
+  observed.unknownOutcomeTarget = observe(() => engine.completeStep({
+    ...binding(start('branch').id), outputs: { links: ['sample'] }, summary: 'Unknown', outcome: 'undecided',
+  }).task.current_node_id)
 
   register('check', [{ ...a, guard: { checks: [
     { id: 'artifact', kind: 'file_exists', path: join(root, 'missing.txt') },
   ] } }, b], edges)
   const checked = start('check')
-  const failed = engine.completeStep({ taskId: checked.id, summary: 'Try', outputs: { links: ['draft-only'] } })
+  const failed = engine.completeStep({ ...binding(checked.id), summary: 'Try', outputs: { links: ['draft-only'] } })
   const resumed = engine.getNextBrief(checked.id).brief?.markdown ?? ''
   observed.failedOutput = { result: failed.status, inCompletedSection: /已完成节点产出[^]*draft-only/.test(resumed) }
 
   observed.briefGrowth = [0, 1000, 10000].map((characters) => {
     const taskId = start('review').id
-    const result = engine.completeStep({ taskId, summary: 'Collect', outputs: { links: ['x'.repeat(characters)] } })
+    const result = engine.completeStep({ ...binding(taskId), summary: 'Collect', outputs: { links: ['x'.repeat(characters)] } })
     const brief = engine.getNextBrief(taskId).brief
     return { characters, next: result.brief?.estimated_tokens, resume: brief?.estimated_tokens, length: brief?.markdown.length }
   })
@@ -82,12 +96,12 @@ try {
     proposed_markdown: 'Generated text', trigger_text: null, evidence_summary: 'Synthetic case',
     base_file_hash: null, status: 'pending', created_at: nowIso(), reviewed_at: null,
   })
-  const preview = previewProposalWriteback(vault, proposal)
+  const preview = previewProposalWriteback(vault, proposal, {}, store)
   const file = join(root, 'draft.md')
   writeFileSync(file, 'Human text', { flag: 'wx' })
   try {
     await applyProposalWriteback({
-      vault, store, writeQueue: new SerialWriteQueue(), proposalId: proposal.id, expectedBaseHash: preview.current_hash,
+      vault, store, writeQueue: new SerialWriteQueue(), proposalId: proposal.id, requestId: preview.request_id, expectedBaseHash: preview.current_hash,
     })
     observed.newFileConflict = 'write_accepted'
   } catch (err) {

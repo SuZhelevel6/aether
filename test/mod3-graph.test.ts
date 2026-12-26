@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -85,6 +86,14 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
 
     const engine = new WorkflowEngine(store, 'http://127.0.0.1:7520')
 
+    const complete = (step: Omit<Parameters<typeof engine.completeStep>[0], 'request_id' | 'node_id' | 'expected_revision' | 'attempt'>) => {
+      const current = store.getTask(step.taskId)!
+      return engine.completeStep({
+        ...step, request_id: randomUUID(), expected_revision: current.revision,
+        node_id: current.current_node_id, attempt: current.attempt,
+      })
+    }
+
     // Start wf_review
     const started = engine.startTask({
       title: '评审示例文档 TestOnlyValue9988',
@@ -100,7 +109,7 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
     // Attempt step_done on n_manifest BEFORE creating manifest.json -> check1 fails, check2 marked 'not_run'!
     const issueDir = join(tmp, 'issue-01')
     mkdirSync(issueDir, { recursive: true })
-    const failRes = engine.completeStep({
+    const failRes = complete({
       taskId: started.task.id,
       summary: 'Checked manifest',
       outputs: { folder: issueDir },
@@ -115,7 +124,7 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
       JSON.stringify({ files: ['app.txt'] }),
       'utf8',
     )
-    const step1 = engine.completeStep({
+    const step1 = complete({
       taskId: started.task.id,
       summary: 'Manifest checked',
       outputs: { folder: issueDir },
@@ -125,7 +134,7 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
 
     // Complete n_sections with outcome 'ready' and 2 sections -> jumps directly to n_review
     writeFileSync(join(issueDir, 'sections.json'), JSON.stringify({ sections: ['C1', 'C2'] }), 'utf8')
-    const step2 = engine.completeStep({
+    const step2 = complete({
       taskId: started.task.id,
       summary: 'Read sections C1, C2',
       outcome: 'ready',
@@ -138,7 +147,7 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
     assert.deepEqual(step2.brief!.resolved_fanout_items, ['C1', 'C2'])
 
     // Test fanout missing item C2 -> rejected with fanout_invalid
-    const badFanout = engine.completeStep({
+    const badFanout = complete({
       taskId: started.task.id,
       summary: 'Partial fanout',
       subItems: [{ item_id: 'C1', status: 'done', finding: 'Matched #1' }],
@@ -147,7 +156,7 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
     assert.ok(badFanout.error_detail!.includes('C2'))
 
     // Complete n_review properly with both C1 & C2 -> advances to n_check
-    const step3 = engine.completeStep({
+    const step3 = complete({
       taskId: started.task.id,
       summary: 'Matched all sections',
       subItems: [
@@ -164,7 +173,7 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
       { item_id: 'C2', status: 'done' as const, finding: 'Needs clarification' },
     ]
     // Backtrack #1 (allowed, max_triggers = 2)
-    const bt1 = engine.completeStep({
+    const bt1 = complete({
       taskId: started.task.id,
       summary: 'Backtrack 1',
       outcome: 'revisit',
@@ -174,11 +183,11 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
     assert.equal(bt1.task.current_node_id, 'n_clarify')
 
     // Move n_clarify -> n_review -> n_check (#2 visit)
-    engine.completeStep({ taskId: started.task.id, summary: 'Clarification 1' })
-    engine.completeStep({ taskId: started.task.id, summary: 'Match 2', subItems: btSubItems })
+    complete({ taskId: started.task.id, summary: 'Clarification 1' })
+    complete({ taskId: started.task.id, summary: 'Match 2', subItems: btSubItems })
 
     // Backtrack #2 (allowed)
-    const bt2 = engine.completeStep({
+    const bt2 = complete({
       taskId: started.task.id,
       summary: 'Backtrack 2',
       outcome: 'revisit',
@@ -187,11 +196,11 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
     assert.equal(bt2.status, 'advanced')
 
     // Move n_clarify -> n_review (3rd visit) -> n_check (3rd visit)
-    engine.completeStep({ taskId: started.task.id, summary: 'Clarification 2' })
-    engine.completeStep({ taskId: started.task.id, summary: 'Match 3', subItems: btSubItems })
+    complete({ taskId: started.task.id, summary: 'Clarification 2' })
+    complete({ taskId: started.task.id, summary: 'Match 3', subItems: btSubItems })
 
     // Backtrack #3 -> exceeds max_triggers=2 AND max_node_visits=3 -> MUST trip circuit breaker into needs_you!
-    const bt3 = engine.completeStep({
+    const bt3 = complete({
       taskId: started.task.id,
       summary: 'Backtrack 3 infinite loop attempt',
       outcome: 'revisit',
@@ -256,7 +265,7 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
       policy: 'interactive',
     })
     writeFileSync(join(gitDir, 'app.kt'), 'fun main() = println("v2-fixed")\n', 'utf8')
-    const gatedDone = engine.completeStep({
+    const gatedDone = complete({
       taskId: fixTask.task.id,
       summary: 'Updated to v2-fixed',
     })
@@ -275,12 +284,12 @@ test('Module 3: Seed wf_review workflow state machine, checks, fanout, loop brea
     }).trim()
     assert.equal(commitCount, '1')
 
-    // Restore 'before' snapshot and verify working file reverted cleanly
-    restoreShadowSnapshot(gitDir, snaps[0].commit_sha)
-    assert.ok(readFileSync(join(gitDir, 'app.kt'), 'utf8').includes('v1'))
+    // A preview must never overwrite local changes.
+    assert.throws(() => restoreShadowSnapshot(gitDir, snaps[0].commit_sha), /SNAPSHOT_READ_ONLY/)
+    assert.ok(readFileSync(join(gitDir, 'app.kt'), 'utf8').includes('v2-fixed'))
 
     // Human approve finishes the workflow
-    const approved = engine.humanApproveTask(fixTask.task.id, 'human_cli', 'LGTM')
+    const approved = engine.humanApproveTask(fixTask.task.id, 'human_cli', 'LGTM', engine.reviewTask(gatedDone.task))
     assert.equal(approved.completed, true)
     assert.equal(approved.task.status, 'completed')
 

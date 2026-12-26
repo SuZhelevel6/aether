@@ -1029,12 +1029,14 @@ export const ConstellationView: React.FC<ConstellationViewProps> = ({
       if (srcIdx === -1 || dstIdx === -1 || conn.source === conn.target) return
 
       const isBacktrack = dstIdx < srcIdx
+      const hasDefault = activeWf.parsed.edges.some(e => e.from === conn.source && (e.default || !e.when))
       const newEdge: WorkflowEdgeDef = {
         from: conn.source,
         to: conn.target,
         ...(isBacktrack
-          ? { backtrack: true, max_triggers: 2, label: '未达标回退重查' }
-          : { default: true, label: '下一步' }),
+          ? { backtrack: true, when: 'revisit_' + conn.target, max_triggers: 2, label: '未达标回退重查' }
+          : hasDefault ? { when: 'to_' + conn.target, label: '条件分支' }
+            : { default: true, label: '下一步' }),
       }
       await persistWorkflow(
         {
@@ -1820,7 +1822,7 @@ export const ConstellationView: React.FC<ConstellationViewProps> = ({
                     className="input"
                     value={selectedEdge.when ?? ''}
                     placeholder="留空则为默认流转边"
-                    onChange={(e) => handleUpdateEdge({ when: e.target.value || undefined })}
+                    onChange={(e) => handleUpdateEdge({ when: e.target.value || undefined, default: !e.target.value })}
                   />
                 </div>
 
@@ -1828,7 +1830,9 @@ export const ConstellationView: React.FC<ConstellationViewProps> = ({
                   <input
                     type="checkbox"
                     checked={Boolean(selectedEdge.backtrack)}
-                    onChange={(e) => handleUpdateEdge({ backtrack: e.target.checked })}
+                    onChange={(e) => handleUpdateEdge(e.target.checked
+                      ? { backtrack: true, default: false, when: selectedEdge.when || 'revisit_' + selectedEdge.to }
+                      : { backtrack: false })}
                   />
                   设为「回退重试连线」（受防死循环回路次数上限保护）
                 </label>

@@ -9,7 +9,6 @@ import {
   Layers,
   Play,
   Plus,
-  RotateCcw,
   ShieldAlert,
   Sparkles,
   ThumbsDown,
@@ -40,6 +39,20 @@ interface WorkbenchViewProps {
   onOpenNewTaskModal: () => void
   onRefreshAll: () => void
   notify: (msg: string, isError?: boolean) => void
+}
+
+function decisionLabel(task: TaskRecord) {
+  const gate = task.pending
+  switch (gate?.kind) {
+    case 'checkpoint': return gate.target ? '接受后将检查下一步的权限 · ' + gate.target : '接受报告后结束任务'
+    case 'loop': return '已达回路上限，仅允许再进入一次 ' + gate.target
+    case 'write': return '允许当前步骤修改项目文件 · ' + task.current_node_id
+    case 'retry': return '子项失败，需要重做本步'
+    case 'legacy': return '旧版审批缺少依据，只能重新执行本步或取消任务'
+    case 'interrupted': return '检查中断，核对外部结果后再决定是否重试'
+    case 'unblock': return '等待外部条件 · ' + task.wait_reason
+    default: return task.status === 'blocked' ? '请先完成前置任务，完成后将自动解除阻塞' : '旧审批缺少依据，不能直接放行'
+  }
 }
 
 function renderUnifiedDiff(diffText: string): React.ReactNode {
@@ -81,7 +94,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   notify,
 }) => {
   const [subMode, setSubMode] = useState<'kanban' | 'staging'>('kanban')
-  const [showCompleted, setShowCompleted] = useState(false)
+  const [showArchived, setShowArchived] = useState(false)
 
   // Task Drawer State
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
@@ -98,7 +111,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [editRelPath, setEditRelPath] = useState('')
   const [editHeading, setEditHeading] = useState<string>('')
   const [editMarkdown, setEditMarkdown] = useState('')
-  const [previewDto, setPreviewDto] = useState<WritebackPreviewDto | null>(null)
+  const [previewResult, setPreviewResult] = useState<{ key: string; preview: WritebackPreviewDto } | null>(null)
+  const [previewError, setPreviewError] = useState('')
+  const [previewRound, setPreviewRound] = useState(0)
+  const [reviewRound, setReviewRound] = useState(0)
+  const [rejectTicket, setRejectTicket] = useState<{ id: string; request_id: string } | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [rejectModalOpen, setRejectModalOpen] = useState(false)
   const [rejectScope, setRejectScope] = useState<RejectionScope>('workflow_node')
@@ -116,39 +133,43 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     [proposals, proposalFilter],
   )
 
-  const openTaskDrawer = useCallback(
-    async (taskId: string) => {
-      setSelectedTaskId(taskId)
-      try {
-        const detail = await api.getTaskDetail(taskId)
-        setTaskDetail(detail)
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), true)
-      }
-    },
-    [notify],
-  )
+  const openTaskDrawer = useCallback((taskId: string) => {
+    setTaskDetail(null)
+    setSelectedTaskId(taskId)
+    setDecisionNote('')
+    setDrawerTab('brief')
+    setReviewRound(n => n + 1)
+  }, [])
 
   useEffect(() => {
     if (focusTaskId) {
       setSubMode('kanban')
-      void openTaskDrawer(focusTaskId)
+      openTaskDrawer(focusTaskId)
       onClearFocusTask()
     }
   }, [focusTaskId, openTaskDrawer, onClearFocusTask])
 
-  // Refresh open task drawer when tasks prop updates
+  // Never replace a decision silently while a reviewer is reading it.
   useEffect(() => {
-    if (selectedTaskId) {
-      void api.getTaskDetail(selectedTaskId).then(setTaskDetail).catch(() => {})
-    }
-  }, [tasks, selectedTaskId])
+    if (!selectedTaskId) return
+    let cancelled = false
+    api.getTaskDetail(selectedTaskId)
+      .then(detail => { if (!cancelled) setTaskDetail(detail) })
+      .catch(err => { if (!cancelled) notify(String(err), true) })
+    return () => { cancelled = true }
+  }, [selectedTaskId, reviewRound, notify])
+
+  const changed = taskDetail && tasks.some(t => t.id === taskDetail.task.id && t.revision > taskDetail.task.revision)
+  const refreshReview = () => {
+    setTaskDetail(null)
+    setReviewRound(n => n + 1)
+  }
 
   // Select first proposal in current filter automatically
   useEffect(() => {
     if (filteredProposals.length === 0) {
       setSelectedProposalId(null)
-      setPreviewDto(null)
+      setPreviewResult(null)
       return
     }
     if (!selectedProposalId || !filteredProposals.some((p) => p.id === selectedProposalId)) {
@@ -174,24 +195,26 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setEditMarkdown(p.proposed_markdown)
   }
 
-  // Live debounced Unified Diff preview
+  const edits = useMemo(() => ({
+    action_type: editActionType, target_rel_path: editRelPath,
+    target_heading: editHeading.trim() || null, proposed_markdown: editMarkdown,
+  }), [editActionType, editRelPath, editHeading, editMarkdown])
+  const previewKey = JSON.stringify([selectedProposalId, edits, previewRound])
+  const previewDto = previewResult?.key === previewKey ? previewResult.preview : null
+
   useEffect(() => {
-    if (!selectedProposal) return
+    if (!selectedProposalId || selectedProposal?.status !== 'pending') return
+    let cancelled = false
+    setPreviewLoading(true)
+    setPreviewError('')
     const timer = setTimeout(() => {
-      setPreviewLoading(true)
-      api
-        .previewProposal(selectedProposal.id, {
-          action_type: editActionType,
-          target_rel_path: editRelPath,
-          target_heading: editHeading.trim() ? editHeading.trim() : null,
-          proposed_markdown: editMarkdown,
-        })
-        .then((res) => setPreviewDto(res.preview))
-        .catch((err) => notify(err instanceof Error ? err.message : String(err), true))
-        .finally(() => setPreviewLoading(false))
+      api.previewProposal(selectedProposalId, edits)
+        .then(res => { if (!cancelled) setPreviewResult({ key: previewKey, preview: res.preview }) })
+        .catch(err => { if (!cancelled) setPreviewError(err instanceof Error ? err.message : String(err)) })
+        .finally(() => { if (!cancelled) setPreviewLoading(false) })
     }, 220)
-    return () => clearTimeout(timer)
-  }, [selectedProposal, editActionType, editRelPath, editHeading, editMarkdown, notify])
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [selectedProposalId, selectedProposal?.status, edits, previewKey])
 
   const columns = useMemo(() => {
     const byStatus = {
@@ -199,38 +222,27 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       ready: tasks.filter((t) => t.status === 'ready'),
       running: tasks.filter((t) => t.status === 'running'),
       blocked: tasks.filter((t) => t.status === 'blocked'),
-      completed: tasks.filter((t) => t.status === 'completed'),
+      archived: tasks.filter(t => t.status === 'completed' || t.status === 'cancelled'),
     }
     return byStatus
   }, [tasks])
 
-  const handleTaskApprove = async (taskId: string, isUnblock = false) => {
+  const handleDecision = async (action: 'approve' | 'reject' | 'unblock') => {
+    if (!taskDetail?.decision || changed || busyAction) return
+    const { task, decision } = taskDetail
     setBusyAction(true)
     try {
-      const res = isUnblock
-        ? await api.unblockTask(taskId, decisionNote || '人工确认解除阻塞，继续推进')
-        : await api.approveTask(taskId, decisionNote || 'Web 工作台人工审核放行')
-      notify(res.completed ? '任务已放行并圆满完成' : `已放行推进至节点：${res.task.current_node_id}`)
+      const result = action === 'approve'
+        ? await api.approveTask(task.id, decision, decisionNote)
+        : action === 'unblock'
+          ? await api.unblockTask(task.id, decision, decisionNote)
+          : await api.rejectTask(task.id, decision, decisionNote || '请补充证据，重新提交')
+      const status = result.task.status
+      notify(status === 'completed' ? '已接受结果并结束任务' : status === 'cancelled' ? '已拒绝写入并取消任务'
+        : status === 'needs_you' ? '本次决定已记录，下一步还需独立确认' : '已记录决定，任务可继续')
       setDecisionNote('')
       onRefreshAll()
-      const refreshed = await api.getTaskDetail(taskId)
-      setTaskDetail(refreshed)
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), true)
-    } finally {
-      setBusyAction(false)
-    }
-  }
-
-  const handleTaskReject = async (taskId: string) => {
-    setBusyAction(true)
-    try {
-      await api.rejectTask(taskId, decisionNote || '需补充客观证据后重新提交')
-      notify('已打回当前节点要求重做')
-      setDecisionNote('')
-      onRefreshAll()
-      const refreshed = await api.getTaskDetail(taskId)
-      setTaskDetail(refreshed)
+      refreshReview()
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true)
     } finally {
@@ -247,51 +259,38 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     }
   }
 
-  const handleRestoreSnapshot = async (taskId: string, snapshotId: string) => {
-    if (!window.confirm('确认将该 Git 影子快照还原至本地工作区？此操作会回滚该节点产生的文件改动。')) {
-      return
-    }
-    setBusyAction(true)
-    try {
-      await api.restoreSnapshot(taskId, snapshotId)
-      notify('已从影子快照安全还原工作区代码')
-      const refreshed = await api.getTaskDetail(taskId)
-      setTaskDetail(refreshed)
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), true)
-    } finally {
-      setBusyAction(false)
-    }
-  }
-
   const handleApproveProposal = async () => {
-    if (!selectedProposal) return
+    if (!selectedProposal || !previewDto || previewLoading || busyAction || previewDto.writeback_mode !== 'reviewed') return
     setBusyAction(true)
     try {
       const res = await api.approveProposal(selectedProposal.id, {
-        base_file_hash: previewDto?.current_hash ?? selectedProposal.base_file_hash,
-        action_type: editActionType,
-        target_rel_path: editRelPath,
-        target_heading: editHeading.trim() ? editHeading.trim() : null,
-        proposed_markdown: editMarkdown,
+        ...edits, request_id: previewDto.request_id, base_file_hash: previewDto.current_hash,
       })
-      notify(`经验已原子回写至 ${res.proposal.target_rel_path}`)
+      setPreviewResult(null)
+      notify('经验已写入 ' + res.proposal.target_rel_path)
       onRefreshAll()
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), true)
-    } finally {
-      setBusyAction(false)
-    }
+      setPreviewResult(null)
+      setPreviewError(err instanceof Error ? err.message : String(err))
+    } finally { setBusyAction(false) }
+  }
+
+  const openRejection = async (id: string) => {
+    try {
+      const { request_id } = await api.reviewRejection(id)
+      setRejectTicket({ id, request_id })
+      setRejectModalOpen(true)
+    } catch (err) { notify(String(err), true) }
   }
 
   const handleConfirmRejectProposal = async () => {
-    if (!selectedProposal) return
+    if (!selectedProposal || rejectTicket?.id !== selectedProposal.id) return
     setBusyAction(true)
     try {
       await api.rejectProposal(selectedProposal.id, {
         scope: rejectScope,
         reason: rejectReason.trim() || '不符合团队知识沉淀规范，予以打回',
-        title: selectedProposal.title,
+        request_id: rejectTicket.request_id,
       })
       notify('已打回提案并写入拒绝记忆护栏（后续简报将自动置顶警示）')
       setRejectModalOpen(false)
@@ -335,6 +334,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             <span className="badge badge-neutral">自由探索 Freeform</span>
           )}
           {bl && <span className="badge badge-violet">{bl.name}</span>}
+          {t.status === 'cancelled' && <span className="badge badge-neutral">已取消</span>}
+          {t.status === 'completed' && <span className="badge badge-emerald">已完成</span>}
           {t.policy === 'non_destructive' && (
             <span className="badge badge-neutral">非破坏策略</span>
           )}
@@ -374,7 +375,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             }}
           >
             <AlertTriangle size={13} />
-            <span>{t.wait_reason}</span>
+            <span>{decisionLabel(t)}</span>
           </div>
         )}
 
@@ -385,9 +386,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           >
             <button
               className="btn btn-primary btn-sm"
-              onClick={() => handleTaskApprove(t.id, false)}
+              onClick={() => openTaskDrawer(t.id)}
             >
-              <ThumbsUp size={12} /> 批准放行
+              <ShieldAlert size={12} /> 查看待决事项
             </button>
           </div>
         )}
@@ -474,7 +475,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               className={`subtab ${subMode === 'kanban' ? 'active' : ''}`}
               onClick={() => setSubMode('kanban')}
             >
-              <Layers size={14} /> 多线程任务流看板 ({tasks.filter((t) => t.status !== 'completed').length})
+              <Layers size={14} /> 多线程任务流看板 ({tasks.length - columns.archived.length})
             </button>
             <button
               className={`subtab ${subMode === 'staging' ? 'active' : ''}`}
@@ -508,10 +509,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             >
               <input
                 type="checkbox"
-                checked={showCompleted}
-                onChange={(e) => setShowCompleted(e.target.checked)}
+                checked={showArchived}
+                onChange={(e) => setShowArchived(e.target.checked)}
               />
-              显示已完成归档 ({columns.completed.length})
+              显示已结束任务 ({columns.archived.length})
             </label>
           )}
           <button className="btn btn-primary btn-sm" onClick={onOpenNewTaskModal}>
@@ -593,10 +594,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             </div>
           </div>
 
-          {showCompleted && columns.completed.length > 0 && (
+          {showArchived && columns.archived.length > 0 && (
             <div className="card" style={{ marginTop: 18, padding: 14 }}>
               <div style={{ fontWeight: 600, marginBottom: 10, color: 'var(--text-secondary)' }}>
-                已完成归档 ({columns.completed.length})
+                已结束任务 ({columns.archived.length})
               </div>
               <div
                 style={{
@@ -605,7 +606,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   gap: 10,
                 }}
               >
-                {columns.completed.map(renderTaskCard)}
+                {columns.archived.map(renderTaskCard)}
               </div>
             </div>
           )}
@@ -719,16 +720,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       <button
                         className="btn btn-danger"
                         disabled={busyAction}
-                        onClick={() => setRejectModalOpen(true)}
+                        onClick={() => openRejection(selectedProposal.id)}
                       >
                         <ThumbsDown size={14} /> 打回并记入拒绝红线
                       </button>
                       <button
                         className="btn btn-primary"
-                        disabled={busyAction}
+                        disabled={busyAction || previewLoading || previewDto?.writeback_mode !== 'reviewed'}
                         onClick={handleApproveProposal}
                       >
-                        <ThumbsUp size={14} /> 批准并原子写入本地 Markdown
+                        <ThumbsUp size={14} /> {previewDto?.writeback_mode === 'preview_only' ? '当前仅允许预览' : '按预览写入 Markdown'}
                       </button>
                     </div>
                   )}
@@ -738,7 +739,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: '170px 1fr 240px',
+                    gridTemplateColumns: '245px 1fr 240px',
                     gap: 10,
                     background: 'var(--bg-subtle)',
                     padding: 12,
@@ -813,7 +814,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       )}
                     </div>
                     <div style={{ flex: 1, overflowY: 'auto', maxHeight: 460 }}>
-                      {previewDto ? renderUnifiedDiff(previewDto.unified_diff) : <div className="empty-box">加载预览中...</div>}
+                      {selectedProposal.status !== 'pending' ? <div className="empty-box">该提案已处理</div>
+                        : previewDto ? renderUnifiedDiff(previewDto.unified_diff)
+                        : previewLoading ? <div className="empty-box" role="status">加载预览中…</div>
+                          : <div role="alert" style={{ padding: 14, background: 'var(--amber-soft)', borderRadius: 8, fontSize: 13 }}>
+                              <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <AlertTriangle size={15} /> 写入已暂停，草稿仍保留
+                              </strong>
+                              <p>{previewError || '请刷新预览并核对最新差异。'}</p>
+                              <button className="btn btn-sm" onClick={() => setPreviewRound(n => n + 1)}>刷新预览</button>
+                            </div>}
                     </div>
                   </div>
                 </div>
@@ -824,7 +834,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       )}
 
       {/* Reject Proposal Modal */}
-      {rejectModalOpen && selectedProposal && (
+      {rejectModalOpen && selectedProposal && rejectTicket?.id === selectedProposal.id && (
         <div className="modal-backdrop" onClick={() => setRejectModalOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ padding: '15px 18px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -870,7 +880,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       )}
 
       {/* Task Slide-over Inspector Drawer */}
-      {selectedTaskId && taskDetail && (
+      {selectedTaskId && taskDetail && selectedTaskId === taskDetail.task.id && (
         <div className="overlay-backdrop" onClick={() => setSelectedTaskId(null)}>
           <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
             <div
@@ -914,43 +924,42 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <div style={{ fontWeight: 600, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <ShieldAlert size={15} />
                   <span>
-                    等待人工物理确认：{taskDetail.task.wait_reason || '关键工序关卡审核'}
+                    第 {taskDetail.task.attempt} 轮 · 版本 {taskDetail.task.revision} · {decisionLabel(taskDetail.task)}
                   </span>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <input
-                    className="input"
-                    placeholder="输入审批意见或打回修改指令（可选）..."
-                    value={decisionNote}
-                    onChange={(e) => setDecisionNote(e.target.value)}
-                  />
-                  {taskDetail.task.status === 'needs_you' ? (
-                    <>
-                      <button
-                        className="btn btn-danger"
-                        disabled={busyAction}
-                        onClick={() => handleTaskReject(taskDetail.task.id)}
-                      >
-                        <ThumbsDown size={13} /> 打回重做
-                      </button>
-                      <button
-                        className="btn btn-primary"
-                        disabled={busyAction}
-                        onClick={() => handleTaskApprove(taskDetail.task.id, false)}
-                      >
-                        <ThumbsUp size={13} /> 批准放行
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      className="btn btn-primary"
-                      disabled={busyAction}
-                      onClick={() => handleTaskApprove(taskDetail.task.id, true)}
-                    >
-                      <Play size={13} /> 解除阻塞 / 扩充回路配额续跑
-                    </button>
-                  )}
-                </div>
+                {taskDetail.task.pending && 'draft' in taskDetail.task.pending && (
+                  <div style={{ maxHeight: 155, overflow: 'auto', fontSize: 12 }}>
+                    <strong>{taskDetail.task.pending.summary}</strong>
+                    <div>{taskDetail.checks.some(c => c.attempt === taskDetail.task.attempt)
+                      ? '本轮配置的检查已通过，详见校验记录' : '本轮仅由 AI 报告，未配置自动检查'}</div>
+                    <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(taskDetail.task.pending.draft, null, 2)}</pre>
+                  </div>
+                )}
+                {taskDetail.decision && (
+                  <>
+                    <input className="input" placeholder="输入审批意见或打回修改指令（可选）..."
+                      value={decisionNote} onChange={e => setDecisionNote(e.target.value)} />
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button className="btn" disabled={busyAction} onClick={refreshReview}>刷新审阅</button>
+                      {changed ? <span role="alert">任务已更新，请刷新后重新核对。</span>
+                        : taskDetail.task.pending?.kind === 'unblock' ? (
+                          <button className="btn btn-primary" disabled={busyAction} onClick={() => handleDecision('unblock')}>
+                            <Play size={13} /> 确认已解除阻塞
+                          </button>
+                        ) : (
+                          <>
+                            <button className="btn btn-danger" disabled={busyAction} onClick={() => handleDecision('reject')}>
+                              <ThumbsDown size={13} /> {['write', 'interrupted', 'legacy'].includes(taskDetail.task.pending?.kind ?? '') ? '拒绝并取消任务' : '打回重做'}
+                            </button>
+                            <button className="btn btn-primary" disabled={busyAction} onClick={() => handleDecision('approve')}>
+                              <ThumbsUp size={13} /> {taskDetail.task.pending?.kind === 'write' ? '允许本次写入'
+                                : taskDetail.task.pending?.kind === 'checkpoint' ? '接受本步结果' : '允许再试一次'}
+                            </button>
+                          </>
+                        )}
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
@@ -1039,7 +1048,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         <div style={{ flex: 1 }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                             <span className="mono" style={{ fontWeight: 600 }}>
-                              [{c.node_id}] {c.check_id}
+                              [{c.node_id}] {c.check_id} · {c.attempt ? '第 ' + c.attempt + ' 轮' : '历史记录'}
                             </span>
                             <span
                               className={`badge ${
@@ -1130,13 +1139,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             >
                               <FileDiff size={13} /> 查看 Diff
                             </button>
-                            <button
-                              className="btn btn-danger btn-sm"
-                              disabled={busyAction}
-                              onClick={() => handleRestoreSnapshot(taskDetail.task.id, snap.id)}
-                            >
-                              <RotateCcw size={13} /> 还原至此快照
-                            </button>
+                            <span className="badge badge-neutral">只读预览</span>
                           </div>
                         </div>
                         {snapshotDiffs[snap.id] !== undefined && (

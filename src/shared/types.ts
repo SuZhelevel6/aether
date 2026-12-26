@@ -24,6 +24,7 @@ export interface AetherConfig {
   }
   vaults: VaultConfig[]
   session_archives: SessionArchive[]
+  writeback_mode: 'reviewed' | 'preview_only'
   headless_runners: {
     default: string
     runners: Record<string, RunnerTemplate>
@@ -214,8 +215,28 @@ export interface VisitCounts {
   extra_node_quota?: Record<string, number>
 }
 
+export interface DecisionTicket {
+  request_id: string
+  expected_revision: number
+}
+
+export interface StepBinding extends DecisionTicket {
+  node_id: string | null
+  attempt: number
+}
+
+// Only a checkpoint or loop decision may carry an unaccepted submission.
+export type PendingDecision =
+  | { kind: 'checkpoint' | 'loop'; target: string | null; outcome?: string;
+      draft: Record<string, unknown>; summary: string; workflow_hash: string; baseline_hash: string | null }
+  | { kind: 'write'; workflow_hash: string; baseline_hash: string | null }
+  | { kind: 'retry' | 'unblock' | 'interrupted' | 'legacy' }
+
 export interface TaskRecord {
   id: string
+  revision: number
+  attempt: number
+  pending: PendingDecision | null
   title: string
   mode: 'workflow' | 'freeform'
   workflow_id: string | null
@@ -245,6 +266,7 @@ export interface TaskEventRecord {
 
 export interface TaskCheckResultRecord {
   id: number
+  attempt: number
   task_id: string
   node_id: string
   check_id: string

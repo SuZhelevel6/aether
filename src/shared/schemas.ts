@@ -22,6 +22,7 @@ export const AetherConfigSchema = z.object({
     })
     .default({ host: '127.0.0.1', port: 7520 }),
   vaults: z.array(VaultConfigSchema).default([]),
+  writeback_mode: z.enum(['reviewed', 'preview_only']).default('reviewed'),
   session_archives: z.array(z.object({
     host: z.enum(['cursor', 'claude', 'dsh']),
     dir: z.string().trim().min(1),

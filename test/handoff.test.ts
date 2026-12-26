@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +14,10 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
   const text = (reply.content as Array<{ text: string }>)[0].text
   const [header] = text.split('\n\n---\n\n')
   return { data: JSON.parse(header) as Record<string, unknown>, text }
+}
+
+function binding(data: Record<string, unknown>) {
+  return { request_id: randomUUID(), expected_revision: data.expected_revision, node_id: data.node_id, attempt: data.attempt }
 }
 
 test('A second MCP client can resume a document review after a daemon restart', async () => {
@@ -53,10 +58,10 @@ test('A second MCP client can resume a document review after a daemon restart', 
       })
       const task_id = start.data.task_id
       assert.ok(typeof task_id === 'string')
-      const manifest = await call(client, 'aether_step_done', { task_id, summary: 'Found guide', outputs: { folder } })
+      const manifest = await call(client, 'aether_step_done', { ...binding(start.data), task_id, summary: 'Found guide', outputs: { folder } })
       assert.equal(manifest.data.current_node_id, 'n_sections')
       const sections = await call(client, 'aether_step_done', {
-        task_id, summary: 'Found two sections', outputs: { section_ids: ['A', 'B'] }, outcome: 'ready',
+        ...binding(manifest.data), task_id, summary: 'Found two sections', outputs: { section_ids: ['A', 'B'] }, outcome: 'ready',
       })
       assert.equal(sections.data.current_node_id, 'n_review')
       await call(client, 'aether_note', { task_id, text: 'Verify both examples before approval.' })
@@ -69,16 +74,20 @@ test('A second MCP client can resume a document review after a daemon restart', 
       assert.equal(resumed.data.current_node_id, 'n_review')
       assert.match(resumed.text, /Verify both examples before approval/)
       const sub_items = ['A', 'B'].map(item_id => ({ item_id, status: 'done', finding: 'Example present' }))
+      let step = resumed.data
       for (const expected of ['n_check', 'n_report']) {
-        const result = await call(client, 'aether_step_done', { task_id: id, summary: 'Reviewed A and B', sub_items })
+        const result = await call(client, 'aether_step_done', { ...binding(step), task_id: id, summary: 'Reviewed A and B', sub_items })
         assert.equal(result.data.current_node_id, expected)
+        step = result.data
       }
-      const report = await call(client, 'aether_step_done', { task_id: id, summary: 'Both examples checked' })
+      const report = await call(client, 'aether_step_done', { ...binding(step), task_id: id, summary: 'Both examples checked' })
       assert.equal(report.data.result, 'needs_you')
+      const detail = await fetch(`${baseUrl}/api/tasks/${id}`, { headers: { 'x-aether-web': '1' } })
+      const { decision } = await detail.json() as { decision: Record<string, unknown> }
       const approval = await fetch(`${baseUrl}/api/tasks/${id}/approve`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-aether-web': '1' },
-        body: JSON.stringify({ note: 'Reviewed both sections' }),
+        body: JSON.stringify({ ...decision, note: 'Reviewed both sections' }),
       })
       assert.equal(approval.status, 200)
       const { task } = await approval.json() as { task: { status: string } }

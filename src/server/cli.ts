@@ -3,10 +3,13 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import type { DecisionTicket, TaskRecord } from '../shared/types.js'
 import { ensureAetherDirs, loadOrCreateConfig, resolveAetherPaths } from './config.js'
 import { REPO_ROOT, seedDefaultConfigsIfEmpty, startAetherDaemon } from './daemon.js'
 import { ensureDaemonRunningWithLock, runStdioMcpProxy } from './mcp/stdio-proxy.js'
+import { BACKUP_RETENTION_MS } from './vault/writeback.js'
 import { SerialWriteQueue } from './sync/write-queue.js'
 
 const CLI_FILE = resolve(fileURLToPath(import.meta.url))
@@ -84,6 +87,20 @@ function writeMacLaunchAgent(paths: ReturnType<typeof resolveAetherPaths>): stri
 async function main(): Promise<void> {
   const [, , subcmd = 'help', ...rest] = process.argv
   const paths = resolveAetherPaths(parseFlag(rest, '--home'))
+  if (subcmd === 'backup') {
+    const out = parseFlag(rest, '--out')
+    if (!rest[0]?.startsWith('prop_') || !out) throw new Error('用法: aether backup <prop_id> --out <新文件>')
+    const db = new DatabaseSync(paths.dbPath, { readOnly: true })
+    try {
+      const row = db.prepare(`SELECT backup FROM writeback_journal j JOIN memory_proposals p ON j.proposal_id = p.id
+        WHERE proposal_id = ? AND (p.status = 'pending' OR j.created_at >= ?)`)
+        .get(rest[0], Date.now() - BACKUP_RETENTION_MS)
+      if (typeof row?.backup !== 'string') throw new Error('没有可导出的原文备份。')
+      writeFileSync(out, row.backup, { flag: 'wx', mode: 0o600 })
+      console.log('原文已导出到新文件', out)
+    } finally { db.close() }
+    return
+  }
   ensureAetherDirs(paths)
   const writeQueue = new SerialWriteQueue()
   const config = await loadOrCreateConfig(paths, writeQueue, parseFlag(rest, '--vault'))
@@ -197,34 +214,52 @@ async function main(): Promise<void> {
     throw new Error(`未知宿主目标 "${target ?? ''}"，支持: aether connect cursor | aether connect dsh`)
   }
 
-  if (subcmd === 'approve') {
+  if (subcmd === 'approve' || subcmd === 'reject' || subcmd === 'unblock') {
     const id = rest[0]
-    if (!id) throw new Error('用法: aether approve <tsk_xxx | prop_xxx> [--note "..."]')
-    const note = parseFlag(rest, '--note')
-    await ensureDaemonRunningWithLock({ paths, baseUrl })
-    if (id.startsWith('prop_')) {
-      const res = await callLocalApi(baseUrl, 'POST', `/api/proposals/${id}/approve`, {})
-      console.log(`已批准经验提案 ${id} 并回写至本地 Markdown:`, res.absPath)
-    } else {
-      const res = await callLocalApi(baseUrl, 'POST', `/api/tasks/${id}/approve`, { note })
-      console.log(`已放行任务 ${id}:`, (res.task as { status: string }).status)
-    }
-    return
-  }
-
-  if (subcmd === 'reject') {
-    const id = rest[0]
+    if (!/^(tsk|prop)_[\w-]+$/.test(id)) throw new Error('请指定任务或提案编号。')
+    const proposal = id.startsWith('prop_')
+    if (proposal && subcmd === 'unblock') throw new Error('只能解除任务阻塞。')
+    const url = '/api/' + (proposal ? 'proposals/' : 'tasks/') + id
+    const request_id = parseFlag(rest, '--review')
+    const revision = parseFlag(rest, '--revision')
+    const base = parseFlag(rest, '--base')
     const reason = parseFlag(rest, '--reason') ?? '人工打回'
     const scope = parseFlag(rest, '--scope') ?? 'workflow_node'
-    if (!id) throw new Error('用法: aether reject <tsk_xxx | prop_xxx> --reason "..." [--scope workflow_node|baseline|global]')
+    const note = parseFlag(rest, '--note')
     await ensureDaemonRunningWithLock({ paths, baseUrl })
-    if (id.startsWith('prop_')) {
-      const res = await callLocalApi(baseUrl, 'POST', `/api/proposals/${id}/reject`, { reason, scope })
-      console.log(`已打回提案 ${id} 并沉淀为拒绝记忆:`, (res.rejection as { id: string }).id)
-    } else {
-      const res = await callLocalApi(baseUrl, 'POST', `/api/tasks/${id}/reject`, { reason })
-      console.log(`已打回任务 ${id} 重做当前节点:`, (res.task as { current_node_id: string }).current_node_id)
+    if (!request_id) {
+      const cmd = 'aether ' + subcmd + ' ' + id
+      if (proposal && subcmd === 'approve') {
+        const data = await callLocalApi(baseUrl, 'POST', url + '/preview', {})
+        const preview = data.preview as { request_id: string; current_hash: string | null; unified_diff: string; writeback_mode: string }
+        console.log(preview.unified_diff)
+        if (preview.writeback_mode !== 'reviewed') throw new Error('当前仅可预览。')
+        console.log('尚未写入。确认后执行', cmd, '--review', preview.request_id, '--base', preview.current_hash ?? 'absent')
+      } else if (proposal) {
+        const data = await callLocalApi(baseUrl, 'GET', url)
+        console.log(JSON.stringify(data.proposal, null, 2))
+        console.log('尚未打回。确认后执行', cmd, '--review', data.request_id, '--reason "打回理由" --scope', scope)
+      } else {
+        const data = await callLocalApi(baseUrl, 'GET', url)
+        const task = data.task as TaskRecord
+        const ticket = data.decision as DecisionTicket | null
+        if (!ticket) throw new Error('没有可处理的审批，依赖阻塞时请先完成前置任务。')
+        if ((task.pending?.kind === 'unblock') !== (subcmd === 'unblock')) throw new Error('操作与待决类型不符。')
+        console.log(JSON.stringify({ title: task.title, node: task.current_node_id, attempt: task.attempt,
+          review: task.pending, reason: task.wait_reason, checks: data.checks }, null, 2))
+        console.log('尚未提交。确认后执行', cmd, '--review', ticket.request_id, '--revision', ticket.expected_revision)
+      }
+      if (parseFlag(rest, '--home')) console.log('再次执行时请保留原 --home 参数。')
+      return
     }
+
+    if (proposal && subcmd === 'approve' && !base) throw new Error('请提供预览中的 --base。')
+    if (!proposal && !revision) throw new Error('请提供审阅时显示的 --revision。')
+    const body = proposal
+      ? subcmd === 'approve' ? { request_id, base_file_hash: base === 'absent' ? null : base } : { request_id, reason, scope }
+      : { request_id, expected_revision: Number(revision), note, reason }
+    const result = await callLocalApi(baseUrl, 'POST', url + '/' + subcmd, body)
+    console.log('已记录决定', id, ((result.task ?? result.proposal) as { status: string }).status)
     return
   }
 
@@ -236,8 +271,10 @@ async function main(): Promise<void> {
   aether mcp                         启动薄 stdio MCP 桥接代理（自动按需唤醒守护进程）
   aether connect cursor              一键配置 ~/.cursor/mcp.json
   aether connect dsh [--profile ..]  一键生成 DeepSeek Harness 插件配置
-  aether approve <tsk_id | prop_id>  终端物理放行任务门禁或批准经验入库
-  aether reject <id> --reason "..."  打回任务门禁或将提案转入拒绝记忆
+  aether approve <tsk_id | prop_id>  查看审批依据，按返回的审阅参数确认
+  aether reject <id> --reason "..."  查看打回对象，按返回的审阅参数确认
+  aether unblock <tsk_id>            审阅并解除外部条件阻塞
+  aether backup <prop_id> --out 新文件  导出原文，不覆盖已有文件
 `)
 }
 

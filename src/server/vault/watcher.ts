@@ -18,6 +18,7 @@ export function isVaultPathAllowed(vault: VaultConfig, relPosixPath: string): bo
   for (const pat of vault.exclude_patterns) {
     const clean = pat.replace(/\/\*\*$/, '').replace(/^\*\*\//, '')
     if (pat.startsWith('*.') && relPosixPath.endsWith(pat.slice(1))) return false
+    if (pat.startsWith('**/*.') && relPosixPath.endsWith(pat.slice(4))) return false
     if (pat.startsWith('**/') && relPosixPath.endsWith(pat.slice(3))) return false
     if (clean && (relPosixPath === clean || relPosixPath.startsWith(`${clean}/`))) {
       return false

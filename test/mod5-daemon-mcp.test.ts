@@ -138,15 +138,16 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
       },
     })
     const startMeta = JSON.parse((startRes.content as Array<{ text: string }>)[0].text.split('\n\n---\n\n')[0]) as {
-      task_id: string
+      task_id: string; node_id: string; attempt: number; expected_revision: number
     }
     assert.ok(startMeta.task_id.startsWith('tsk_'))
 
     // Advance step 1 -> step 2
-    await mcpClient.callTool({
+    const step1Res = await mcpClient.callTool({
       name: 'aether_step_done',
       arguments: {
         task_id: startMeta.task_id,
+        request_id: 'collect', node_id: startMeta.node_id, attempt: startMeta.attempt, expected_revision: startMeta.expected_revision,
         summary: 'Collected 2 tasks',
         outputs: { titles: ['topic1'] },
       },
@@ -168,10 +169,12 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
     assert.ok(propJson.proposal_id.startsWith('prop_'))
 
     // Complete step 2 -> hits checkpoint: human -> enters needs_you
+    const step1 = JSON.parse((step1Res.content as Array<{ text: string }>)[0].text.split('\n\n---\n\n')[0])
     const step2Res = await mcpClient.callTool({
       name: 'aether_step_done',
       arguments: {
         task_id: startMeta.task_id,
+        request_id: 'summary', node_id: step1.node_id, attempt: step1.attempt, expected_revision: step1.expected_revision,
         summary: 'Proposed 1 memory',
         outputs: { summary: 'done' },
       },
@@ -179,11 +182,12 @@ test('Module 5: aetherd HTTP/SSE, MCP Streamable HTTP full workflow, human secur
     const step2Json = JSON.parse((step2Res.content as Array<{ text: string }>)[0].text) as { result: string }
     assert.equal(step2Json.result, 'needs_you')
 
-    // Approve via authenticated Web header
+    const detail = await fetch(daemon.baseUrl + '/api/tasks/' + startMeta.task_id, { headers: { 'x-aether-web': '1' } })
+    const { decision } = await detail.json() as { decision: Record<string, unknown> }
     const approveHttp = await fetch(`${daemon.baseUrl}/api/tasks/${startMeta.task_id}/approve`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-aether-web': '1' },
-      body: JSON.stringify({ note: 'Approved from web test' }),
+      body: JSON.stringify({ ...decision, note: 'Approved from web test' }),
     })
     assert.equal(approveHttp.status, 200)
     const approvedData = (await approveHttp.json()) as { completed: boolean }

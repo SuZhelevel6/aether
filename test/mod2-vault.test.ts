@@ -106,7 +106,7 @@ test('Module 2: H2 chunking, CJK bigram FTS5 recall, section writeback & optimis
       reviewed_at: null,
     })
 
-    const preview = previewProposalWriteback(vaultCfg, prop)
+    const preview = previewProposalWriteback(vaultCfg, prop, {}, store)
     assert.ok(preview.unified_diff.includes('+**补充验证：** 示例测试通过。'))
 
     // Simulate concurrent Obsidian edit causing hash mismatch -> must throw WritebackConflictError
@@ -117,6 +117,7 @@ test('Module 2: H2 chunking, CJK bigram FTS5 recall, section writeback & optimis
           store,
           writeQueue,
           proposalId: prop.id,
+          requestId: preview.request_id,
           expectedBaseHash: 'stale_hash_0000',
         }),
       WritebackConflictError,
@@ -128,6 +129,7 @@ test('Module 2: H2 chunking, CJK bigram FTS5 recall, section writeback & optimis
       store,
       writeQueue,
       proposalId: prop.id,
+      requestId: preview.request_id,
       expectedBaseHash: preview.current_hash,
     })
     assert.equal(applied.proposal.status, 'approved')

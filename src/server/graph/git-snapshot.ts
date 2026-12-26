@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { GitSnapshotRecord } from '../../shared/types.js'
+import { CommandError } from '../db/requests.js'
 import { genId, nowIso } from '../db/store.js'
 
 function runGit(repoPath: string, args: string[], extraEnv?: Record<string, string>): string {
@@ -73,11 +74,12 @@ export function captureShadowGitSnapshot(params: {
       : ['commit-tree', treeSha, '-m', `aether snapshot ${taskId} ${nodeId} (${phase})`]
     const commitSha = runGit(repoPath, commitArgs, env)
 
-    const refName = `refs/aether/snapshots/${taskId}/${nodeId}/${phase}`
-    runGit(repoPath, ['update-ref', refName, commitSha])
+    const snapshotId = genId('snap')
+    const refName = `refs/aether/snapshots/${taskId}/${nodeId}/${snapshotId}-${phase}`
+    runGit(repoPath, ['update-ref', refName, commitSha, ''])
 
     return {
-      id: genId('snap'),
+      id: snapshotId,
       task_id: taskId,
       node_id: nodeId,
       phase,
@@ -93,23 +95,19 @@ export function captureShadowGitSnapshot(params: {
 }
 
 export function diffShadowSnapshots(repoPath: string, fromSha: string, toSha?: string): string {
-  if (!isGitRepository(repoPath)) return ''
+  if (!isGitRepository(repoPath)) throw new CommandError('SNAPSHOT_MISSING', '快照仓库已不可用。')
+  const refs = toSha ? [fromSha, toSha] : [fromSha]
+  if (refs.some(ref => !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref))) {
+    throw new CommandError('INVALID_SNAPSHOT', '仅支持已记录的快照版本。')
+  }
   try {
-    if (toSha) {
-      return runGit(repoPath, ['diff', fromSha, toSha])
-    }
-    return runGit(repoPath, ['diff', fromSha])
-  } catch (err) {
-    return `Diff error: ${(err as Error).message}`
+    return runGit(repoPath, ['diff', '--no-ext-diff', '--no-textconv', ...refs, '--'])
+  } catch {
+    throw new CommandError('SNAPSHOT_MISSING', '无法读取快照，原工作区未改动。')
   }
 }
 
-/**
- * Restores tracked & snapshot files from a shadow commit into the working tree without moving HEAD.
- */
-export function restoreShadowSnapshot(repoPath: string, commitSha: string): void {
-  if (!isGitRepository(repoPath)) {
-    throw new Error(`Not a valid Git repository: ${repoPath}`)
-  }
-  runGit(repoPath, ['checkout', commitSha, '--', '.'])
+// Keep old callers fail-closed until a separate recovery workflow is reviewed.
+export function restoreShadowSnapshot(_repoPath: string, _commitSha: string): never {
+  throw new CommandError('SNAPSHOT_READ_ONLY', '快照仅允许查看差异，不会改动工作区或暂存区。', 405)
 }

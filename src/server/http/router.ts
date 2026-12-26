@@ -13,7 +13,8 @@ import type { AetherPaths } from '../config.js'
 import type { AetherStore } from '../db/store.js'
 import { genId, nowIso } from '../db/store.js'
 import type { WorkflowEngine } from '../graph/engine.js'
-import { diffShadowSnapshots, restoreShadowSnapshot } from '../graph/git-snapshot.js'
+import { CommandError, issueReview } from '../db/requests.js'
+import { diffShadowSnapshots } from '../graph/git-snapshot.js'
 import type { GraphConfigLoader } from '../graph/loader.js'
 import { synthesizeNodeBrief } from '../graph/synthesizer.js'
 import { createAetherMcpServer } from '../mcp/tools.js'
@@ -171,6 +172,10 @@ export function createAetherHttpServer(deps: HttpRouterDeps): Server {
         res.end()
         return
       }
+      if (err instanceof CommandError) {
+        sendJson(res, err.status, { error: { code: err.code, message: err.message } })
+        return
+      }
       if (err instanceof WritebackConflictError) {
         sendJson(res, 409, {
           error: {
@@ -286,7 +291,7 @@ async function handleRestApi(
     const currentNode = wf && task.current_node_id ? wf.nodes.find((n) => n.id === task.current_node_id) : null
     const events = deps.store.listTaskEvents(taskId)
     const currentBrief =
-      wf && currentNode
+      task.status !== 'blocked' && task.status !== 'cancelled' && wf && currentNode
         ? synthesizeNodeBrief({
             store: deps.store,
             workflow: wf,
@@ -300,6 +305,8 @@ async function handleRestApi(
 
     sendJson(res, 200, {
       task,
+      decision: task.pending && (req.headers['x-aether-web'] === '1' || req.headers['x-aether-cli'] === '1')
+        ? deps.engine.reviewTask(task) : null,
       events,
       checks: deps.store.listTaskCheckResults(taskId),
       snapshots: deps.store.listGitSnapshots(taskId),
@@ -308,30 +315,21 @@ async function handleRestApi(
     return
   }
 
-  const taskApproveMatch = pathname.match(/^\/api\/tasks\/([\w-]+)\/approve$/)
-  if (taskApproveMatch && method === 'POST') {
+  const taskDecision = pathname.match(/^\/api\/tasks\/([\w-]+)\/(approve|reject|unblock)$/)
+  if (taskDecision && method === 'POST') {
     const actor = assertHumanCaller(req)
     const body = await readJsonBody(req)
-    const result = deps.engine.humanApproveTask(taskApproveMatch[1], actor, body.note ? String(body.note) : undefined)
-    sendJson(res, 200, result)
-    return
-  }
-
-  const taskRejectMatch = pathname.match(/^\/api\/tasks\/([\w-]+)\/reject$/)
-  if (taskRejectMatch && method === 'POST') {
-    const actor = assertHumanCaller(req)
-    const body = await readJsonBody(req)
-    const reason = String(body.reason || '需补充核查后重试')
-    const updated = deps.engine.humanRejectTask(taskRejectMatch[1], actor, reason)
-    sendJson(res, 200, { task: updated })
-    return
-  }
-
-  const taskUnblockMatch = pathname.match(/^\/api\/tasks\/([\w-]+)\/unblock$/)
-  if (taskUnblockMatch && method === 'POST') {
-    const actor = assertHumanCaller(req)
-    const body = await readJsonBody(req)
-    const result = deps.engine.humanApproveTask(taskUnblockMatch[1], actor, body.note ? String(body.note) : '外部条件已就绪')
+    const [, id, action] = taskDecision
+    if (typeof body.request_id !== 'string' || !Number.isSafeInteger(body.expected_revision)) {
+      throw new CommandError('REVIEW_REQUIRED', '请先查看任务详情，提交该次审阅的编号和版本。', 400)
+    }
+    const ticket = { request_id: body.request_id, expected_revision: body.expected_revision as number }
+    const note = String(body.note ?? '')
+    const result = action === 'reject'
+      ? { task: deps.engine.humanRejectTask(id, actor, String(body.reason || '需补充客观证据后重新提交'), ticket) }
+      : action === 'unblock'
+        ? deps.engine.humanUnblockTask(id, actor, note, ticket)
+        : deps.engine.humanApproveTask(id, actor, note, ticket)
     sendJson(res, 200, result)
     return
   }
@@ -339,11 +337,14 @@ async function handleRestApi(
   const snapDiffMatch = pathname.match(/^\/api\/tasks\/([\w-]+)\/snapshots\/([\w-]+)\/diff$/)
   if (snapDiffMatch && method === 'GET') {
     const snap = deps.store.getGitSnapshot(snapDiffMatch[2])
-    if (!snap) {
+    if (!snap || snap.task_id !== snapDiffMatch[1]) {
       sendJson(res, 404, { error: { message: 'Snapshot not found' } })
       return
     }
     const compareTo = query.get('to') || undefined
+    if (compareTo && !deps.store.listGitSnapshots(snap.task_id).some(s => s.repo_path === snap.repo_path && s.commit_sha === compareTo)) {
+      throw new CommandError('INVALID_SNAPSHOT', '对照快照不属于当前任务和仓库。', 400)
+    }
     const diff = diffShadowSnapshots(snap.repo_path, snap.commit_sha, compareTo)
     sendJson(res, 200, { snapshot: snap, diff })
     return
@@ -352,22 +353,7 @@ async function handleRestApi(
   const snapRestoreMatch = pathname.match(/^\/api\/tasks\/([\w-]+)\/snapshots\/([\w-]+)\/restore$/)
   if (snapRestoreMatch && method === 'POST') {
     const actor = assertHumanCaller(req)
-    const snap = deps.store.getGitSnapshot(snapRestoreMatch[2])
-    if (!snap) {
-      sendJson(res, 404, { error: { message: 'Snapshot not found' } })
-      return
-    }
-    restoreShadowSnapshot(snap.repo_path, snap.commit_sha)
-    const seq = deps.store.appendTaskEvent(
-      snap.task_id,
-      snap.node_id,
-      'snapshot_restored',
-      { snapshot_id: snap.id, commit_sha: snap.commit_sha },
-      actor,
-    )
-    deps.sse.emit('task:updated', { task_id: snap.task_id }, seq)
-    sendJson(res, 200, { ok: true, restored: snap })
-    return
+    throw new CommandError('SNAPSHOT_READ_ONLY', '快照仅可预览，不能覆盖工作区和暂存区。', 405)
   }
 
   // -------------------- Workflows & Baselines (Constellation) --------------------
@@ -459,14 +445,25 @@ async function handleRestApi(
     return
   }
 
+  const propReviewMatch = pathname.match(/^\/api\/proposals\/([\w-]+)$/)
+  if (propReviewMatch && method === 'GET') {
+    assertHumanCaller(req)
+    const proposal = deps.store.getProposal(propReviewMatch[1])
+    if (!proposal || proposal.status !== 'pending') throw new CommandError('STALE_PROPOSAL', '提案已处理或不存在。')
+    const request_id = issueReview(deps.store, proposal.id, { operation: 'reject', proposal })
+    sendJson(res, 200, { proposal, request_id })
+    return
+  }
+
   const propPreviewMatch = pathname.match(/^\/api\/proposals\/([\w-]+)\/preview$/)
   if (propPreviewMatch && method === 'POST') {
+    assertHumanCaller(req)
     const prop = deps.store.getProposal(propPreviewMatch[1])
     if (!prop) {
       sendJson(res, 404, { error: { message: 'Proposal not found' } })
       return
     }
-    const vault = deps.config.vaults.find((v) => v.id === prop.vault_id) ?? deps.config.vaults[0]
+    const vault = deps.config.vaults.find((v) => v.id === prop.vault_id)
     if (!vault) throw new Error('No vault configured')
     const body = await readJsonBody(req)
     const preview = previewProposalWriteback(vault, prop, {
@@ -475,8 +472,8 @@ async function handleRestApi(
         body.target_heading !== undefined ? (body.target_heading ? String(body.target_heading) : null) : undefined,
       action_type: body.action_type ? (String(body.action_type) as ProposalActionType) : undefined,
       target_rel_path: body.target_rel_path ? String(body.target_rel_path) : undefined,
-    })
-    sendJson(res, 200, { proposal: prop, preview })
+    }, deps.store)
+    sendJson(res, 200, { proposal: prop, preview: { ...preview, writeback_mode: deps.config.writeback_mode } })
     return
   }
 
@@ -488,15 +485,20 @@ async function handleRestApi(
       sendJson(res, 404, { error: { message: 'Proposal not found' } })
       return
     }
-    const vault = deps.config.vaults.find((v) => v.id === prop.vault_id) ?? deps.config.vaults[0]
+    const vault = deps.config.vaults.find((v) => v.id === prop.vault_id)
     if (!vault) throw new Error('No vault configured')
     const body = await readJsonBody(req)
+    if (deps.config.writeback_mode !== 'reviewed') throw new CommandError('PREVIEW_ONLY', '当前配置只允许预览。', 403)
+    if (typeof body.request_id !== 'string' || !(typeof body.base_file_hash === 'string' || body.base_file_hash === null)) {
+      throw new CommandError('REVIEW_REQUIRED', '需要提交预览返回的请求编号及文件版本。', 400)
+    }
     const applied = await applyProposalWriteback({
       vault,
       store: deps.store,
       writeQueue: deps.writeQueue,
       proposalId: prop.id,
-      expectedBaseHash: body.base_file_hash !== undefined ? (body.base_file_hash as string | null) : prop.base_file_hash,
+      expectedBaseHash: body.base_file_hash,
+      requestId: body.request_id,
       overrides: {
         proposed_markdown: body.proposed_markdown !== undefined ? String(body.proposed_markdown) : undefined,
         target_heading:
@@ -505,8 +507,10 @@ async function handleRestApi(
         target_rel_path: body.target_rel_path ? String(body.target_rel_path) : undefined,
       },
     })
-    deps.sse.emit('proposal:updated', { proposal_id: prop.id, status: 'approved' })
-    deps.sse.emit('vault:synced', { vault_id: vault.id, rel_path: prop.target_rel_path, action: 'writeback' })
+    if (prop.status === 'pending') {
+      deps.sse.emit('proposal:updated', { proposal_id: prop.id, status: 'approved' })
+      deps.sse.emit('vault:synced', { vault_id: vault.id, rel_path: applied.proposal.target_rel_path, action: 'writeback' })
+    }
     sendJson(res, 200, applied)
     return
   }
@@ -523,19 +527,11 @@ async function handleRestApi(
     const reason = String(body.reason || '经验方向不准确，予以打回')
     const scope = (body.scope as 'global' | 'baseline' | 'workflow_node' | undefined) ?? 'workflow_node'
 
-    const updatedProp = deps.store.updateProposalStatus(prop.id, 'rejected')
-    const rej = await deps.rejections.addRejection({
-      scope,
-      workflow_id: prop.workflow_id ?? undefined,
-      node_id: prop.node_id ?? undefined,
-      baseline_id: prop.baseline_id ?? undefined,
-      title: String(body.title || prop.title),
-      reason,
-      source_proposal_id: prop.id,
-    })
-
-    deps.sse.emit('proposal:updated', { proposal_id: prop.id, status: 'rejected', rejection_id: rej.id })
-    sendJson(res, 200, { proposal: updatedProp, rejection: rej })
+    const result = await deps.rejections.rejectProposal(prop.id, String(body.request_id ?? ''), reason, scope)
+    if (prop.status === 'pending') {
+      deps.sse.emit('proposal:updated', { proposal_id: prop.id, status: 'rejected', rejection_id: result.rejection.id })
+    }
+    sendJson(res, 200, result)
     return
   }
 

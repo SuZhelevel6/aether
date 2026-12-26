@@ -92,6 +92,7 @@ export class AutomationScheduler {
           if (task && task.status === 'running') {
             this.store.transitionTaskAtomically({
               taskId: task.id,
+              expectedRevision: task.revision,
               status: 'ready',
               waitReason: null,
               eventType: 'note_added',

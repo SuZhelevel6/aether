@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { join, normalize } from 'node:path'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import YAML from 'yaml'
+import { CommandError, CommandRequest, finishReceipt, issueReview, requireReview } from '../db/requests.js'
+import { publishMarkdown, readMarkdown, recoverStaging, resolveSafeVaultTarget } from './publish.js'
 import { RejectionsFileSchema } from '../../shared/schemas.js'
 import type { MemoryProposalRecord, ProposalActionType, RejectionItem, VaultConfig } from '../../shared/types.js'
 import type { AetherStore } from '../db/store.js'
@@ -9,9 +10,9 @@ import { SerialWriteQueue, sha256Text } from '../sync/write-queue.js'
 import { parseMarkdownDocument } from './parser.js'
 
 export class WritebackConflictError extends Error {
-  readonly expectedHash: string
-  readonly actualHash: string
-  constructor(message: string, expectedHash: string, actualHash: string) {
+  readonly expectedHash: string | null
+  readonly actualHash: string | null
+  constructor(message: string, expectedHash: string | null, actualHash: string | null) {
     super(message)
     this.name = 'WritebackConflictError'
     this.expectedHash = expectedHash
@@ -20,6 +21,7 @@ export class WritebackConflictError extends Error {
 }
 
 export interface WritebackPreview {
+  request_id: string
   abs_path: string
   file_exists: boolean
   current_hash: string | null
@@ -29,29 +31,30 @@ export interface WritebackPreview {
   available_headings: string[]
 }
 
-function resolveSafeVaultTarget(vault: VaultConfig, relPath: string): string {
-  const cleanRel = normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '').replace(/^\/+/, '')
-  const abs = normalize(join(vault.root_path, cleanRel))
-  if (!abs.startsWith(normalize(vault.root_path))) {
-    throw new Error(`Target path escapes vault root: ${relPath}`)
-  }
-  return abs
+function appendBlock(prefix: string, block: string, newline: string): string {
+  const missing = !prefix || prefix.endsWith(newline + newline) ? '' : prefix.endsWith(newline) ? newline : newline + newline
+  return prefix + missing + block + newline
 }
 
-function listH2Headings(markdown: string): string[] {
-  const lines = markdown.split(/\r?\n/)
-  const out: string[] = []
-  let inFence = false
-  for (const line of lines) {
-    if (line.trim().startsWith('```')) {
-      inFence = !inFence
+function sectionOffsets(markdown: string) {
+  const headings: Array<{ title: string; start: number; end: number }> = []
+  let fence = ''
+  for (const match of markdown.matchAll(/^.*$/gm)) {
+    const line = match[0]
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    if (marker) {
+      if (!fence) fence = marker
+      else if (marker.startsWith(fence) && line.trim() === marker) fence = ''
       continue
     }
-    if (inFence) continue
-    const m = line.match(/^##\s+(.+)$/)
-    if (m) out.push(m[1].trim())
+    if (fence) continue
+    const heading = /^ {0,3}(#{1,2})\s+(.+)$/.exec(line)
+    if (!heading) continue
+    const prev = headings.at(-1)
+    if (prev && prev.end === markdown.length) prev.end = match.index
+    if (heading[1] === '##') headings.push({ title: heading[2].trim(), start: match.index, end: markdown.length })
   }
-  return out
+  return headings
 }
 
 export function computeMergedMarkdown(params: {
@@ -66,7 +69,14 @@ export function computeMergedMarkdown(params: {
   const { beforeContent, fileExists, actionType, title, targetHeading, proposedMarkdown, triggerText } = params
   const trimmedBlock = proposedMarkdown.trim()
 
-  if (actionType === 'new_doc' || !fileExists) {
+  if (actionType === 'new_doc' && fileExists) {
+    throw new WritebackConflictError('同名文件已存在。请选择新文件名。', null, sha256Text(beforeContent))
+  }
+  if (actionType === 'replace_section' && !fileExists) {
+    throw new WritebackConflictError('原文件已不存在，请重新预览。', null, null)
+  }
+  if (!trimmedBlock) throw new Error('提案正文不能为空。')
+  if (!fileExists) {
     if (trimmedBlock.startsWith('---')) {
       return `${trimmedBlock}\n`
     }
@@ -79,64 +89,31 @@ export function computeMergedMarkdown(params: {
     return `---\n${YAML.stringify(fm).trim()}\n---\n\n${body}\n`
   }
 
-  const lines = beforeContent.split(/\r?\n/)
+  // Slice the original bytes by line offsets. Do not normalize unrelated
+  // whitespace, fenced code or line endings in a different section.
+  const newline = beforeContent.includes('\r\n') ? '\r\n' : '\n'
+  const block = trimmedBlock.replace(/\r?\n/g, newline)
   const normalizedTarget = targetHeading?.replace(/^##\s+/, '').trim()
-
-  if (normalizedTarget) {
-    let inFence = false
-    let startIdx = -1
-    let endIdx = lines.length
-
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i]
-      if (l.trim().startsWith('```')) {
-        inFence = !inFence
-        continue
-      }
-      if (inFence) continue
-      const m = l.match(/^##\s+(.+)$/)
-      if (m) {
-        const h = m[1].trim()
-        if (startIdx === -1 && (h === normalizedTarget || h.includes(normalizedTarget))) {
-          startIdx = i
-        } else if (startIdx !== -1) {
-          endIdx = i
-          break
-        }
-      }
-    }
-
-    if (startIdx !== -1) {
-      if (actionType === 'replace_section') {
-        const replacement = trimmedBlock.startsWith('## ') ? trimmedBlock : `## ${normalizedTarget}\n\n${trimmedBlock}`
-        const prefix = lines.slice(0, startIdx)
-        const suffix = lines.slice(endIdx)
-        return [...prefix, replacement, '', ...suffix].join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n'
-      }
-
-      // append_section inside matched H2 section
-      const prefix = lines.slice(0, endIdx)
-      while (prefix.length > 0 && prefix[prefix.length - 1].trim() === '') {
-        prefix.pop()
-      }
-      const suffix = lines.slice(endIdx)
-      const merged = [...prefix, '', trimmedBlock, '', ...suffix].join('\n')
-      return merged.replace(/\n{3,}/g, '\n\n').trimEnd() + '\n'
-    }
+  const headings = sectionOffsets(beforeContent)
+  const matches = headings.filter(h => h.title === normalizedTarget)
+  if (matches.length > 1 || (actionType === 'replace_section' && matches.length !== 1)) {
+    throw new Error('目标二级标题不存在或不唯一，请重新选择。')
   }
-
-  // Append to end of file (as new H2 if proposedMarkdown doesn't already start with ##)
-  const blockToAppend =
-    trimmedBlock.startsWith('## ') || trimmedBlock.startsWith('### ')
-      ? trimmedBlock
-      : `## ${normalizedTarget || title}\n\n${trimmedBlock}`
-
-  return `${beforeContent.trimEnd()}\n\n${blockToAppend}\n`
+  if (matches.length) {
+    const { start, end } = matches[0]
+    if (actionType === 'replace_section') {
+      const replacement = block.startsWith('## ') ? block : '## ' + normalizedTarget + newline + newline + block
+      return beforeContent.slice(0, start) + replacement + newline + (end < beforeContent.length ? newline : '') + beforeContent.slice(end)
+    }
+    return appendBlock(beforeContent.slice(0, end), block, newline) +
+      (end < beforeContent.length ? newline : '') + beforeContent.slice(end)
+  }
+  const content = /^#{2,3} /.test(block) ? block : '## ' + (normalizedTarget || title) + newline + newline + block
+  return appendBlock(beforeContent, content, newline)
 }
 
 /**
- * Generates a compact, readable Unified Diff with 3-line context around changed regions.
- * ponytail: Bounded O(N*M) LCS on changed middle region; gracefully falls back to hunk summary above 2500 changed lines.
+ * Show the changed middle region with up to three unchanged lines on each side.
  */
 export function generateUnifiedDiff(relPath: string, before: string, after: string): string {
   if (before === after) return `--- a/${relPath}\n+++ b/${relPath}\n(无差异)`
@@ -181,41 +158,81 @@ export function generateUnifiedDiff(relPath: string, before: string, after: stri
   return out.join('\n')
 }
 
-export function previewProposalWriteback(
-  vault: VaultConfig,
-  proposal: MemoryProposalRecord,
-  overrides?: {
-    proposed_markdown?: string
-    target_heading?: string | null
-    action_type?: ProposalActionType
-    target_rel_path?: string
-  },
-): WritebackPreview {
-  const relPath = overrides?.target_rel_path ?? proposal.target_rel_path
-  const absPath = resolveSafeVaultTarget(vault, relPath)
-  const fileExists = existsSync(absPath)
-  const beforeContent = fileExists ? readFileSync(absPath, 'utf8') : ''
-  const currentHash = fileExists ? sha256Text(beforeContent) : null
+type Change = Pick<MemoryProposalRecord, 'action_type' | 'target_rel_path' | 'target_heading' | 'proposed_markdown'>
+type Applied = { proposal: MemoryProposalRecord; absPath: string; syncedChunks: number }
 
-  const afterContent = computeMergedMarkdown({
-    beforeContent,
-    fileExists,
-    actionType: overrides?.action_type ?? proposal.action_type,
-    title: proposal.title,
-    targetHeading: overrides?.target_heading !== undefined ? overrides.target_heading : proposal.target_heading,
-    proposedMarkdown: overrides?.proposed_markdown ?? proposal.proposed_markdown,
-    triggerText: proposal.trigger_text,
-  })
-
-  return {
-    abs_path: absPath,
-    file_exists: fileExists,
-    current_hash: currentHash,
-    before_content: beforeContent,
-    after_content: afterContent,
-    unified_diff: generateUnifiedDiff(relPath, beforeContent, afterContent),
-    available_headings: fileExists ? listH2Headings(beforeContent) : [],
+function buildPreview(
+  store: AetherStore, vault: VaultConfig, proposal: MemoryProposalRecord, overrides: Partial<Change>,
+) {
+  if (proposal.vault_id !== vault.id) throw new CommandError('VAULT_CHANGED', '知识库已变化。')
+  const change: Change = {
+    target_rel_path: overrides.target_rel_path ?? proposal.target_rel_path,
+    target_heading: overrides.target_heading !== undefined ? overrides.target_heading : proposal.target_heading,
+    proposed_markdown: store.redactor.redact(overrides.proposed_markdown ?? proposal.proposed_markdown),
+    action_type: overrides.action_type ?? proposal.action_type,
   }
+  if (!['new_doc', 'append_section', 'replace_section'].includes(change.action_type)) {
+    throw new CommandError('INVALID_ACTION', '未知的写入方式。', 400)
+  }
+  const path = resolveSafeVaultTarget(vault, change.target_rel_path)
+  const current = readMarkdown(path)
+  const after = computeMergedMarkdown({
+    beforeContent: current.text, fileExists: current.hash !== null,
+    actionType: change.action_type, title: proposal.title, targetHeading: change.target_heading,
+    proposedMarkdown: change.proposed_markdown, triggerText: proposal.trigger_text,
+  })
+  const binding = {
+    vault_id: vault.id, target_path: path, ...change, before_hash: current.hash,
+    after_hash: sha256Text(after), proposal_id: proposal.id,
+  }
+  return { binding, current, after }
+}
+
+export function previewProposalWriteback(
+  vault: VaultConfig, proposal: MemoryProposalRecord, overrides: Partial<Change>, store: AetherStore,
+): WritebackPreview {
+  const { binding, current, after } = buildPreview(store, vault, proposal, overrides)
+  if (proposal.status !== 'pending') throw new CommandError('STALE_PROPOSAL', '提案已处理。')
+  return {
+    request_id: issueReview(store, proposal.id, binding),
+    abs_path: binding.target_path, file_exists: current.hash !== null, current_hash: current.hash,
+    before_content: current.text, after_content: after,
+    unified_diff: generateUnifiedDiff(binding.target_rel_path, current.text, after),
+    available_headings: sectionOffsets(current.text).map(h => h.title),
+  }
+}
+
+export const BACKUP_RETENTION_MS = 7 * 86_400_000
+
+type Journal = ReturnType<typeof buildPreview>['binding'] & {
+  request_id: string
+  fingerprint: string
+  backup: string | null
+}
+
+function finishWriteback(store: AetherStore, journal: Journal, text: string): Applied {
+  const path = journal.target_path
+  const bundle = parseMarkdownDocument({
+    vaultId: journal.vault_id, relPath: journal.target_rel_path, absPath: path,
+    markdown: text, mtimeMs: statSync(path).mtimeMs,
+  })
+  return store.tx(() => {
+    store.replaceDocumentAndChunks(bundle.doc, bundle.chunks)
+    const proposal = store.updateProposalStatus(journal.proposal_id, 'approved', {
+      ...journal, base_file_hash: journal.after_hash,
+    })
+    return finishReceipt(store, journal.proposal_id, journal.request_id, journal.fingerprint,
+      { proposal, absPath: path, syncedChunks: bundle.chunks.length })
+  })
+}
+
+function discardUnpublished(store: AetherStore, row: Journal) {
+  store.tx(() => {
+    store.db.prepare('DELETE FROM writeback_journal WHERE proposal_id = ? AND request_id = ?').run(row.proposal_id, row.request_id)
+    store.db.prepare('DELETE FROM command_receipts WHERE subject = ? AND request_id = ? AND response_json IS NULL')
+      .run(row.proposal_id, row.request_id)
+    store.db.prepare('DELETE FROM review_tickets WHERE request_id = ?').run(row.request_id)
+  })
 }
 
 export async function applyProposalWriteback(params: {
@@ -223,73 +240,81 @@ export async function applyProposalWriteback(params: {
   store: AetherStore
   writeQueue: SerialWriteQueue
   proposalId: string
-  expectedBaseHash?: string | null
-  overrides?: {
-    proposed_markdown?: string
-    target_heading?: string | null
-    action_type?: ProposalActionType
-    target_rel_path?: string
-  }
-}): Promise<{ proposal: MemoryProposalRecord; absPath: string; syncedChunks: number }> {
-  const { vault, store, writeQueue, proposalId, expectedBaseHash, overrides } = params
-  const proposal = store.getProposal(proposalId)
-  if (!proposal) throw new Error(`Proposal not found: ${proposalId}`)
-  if (proposal.status !== 'pending') {
-    throw new Error(`Proposal ${proposalId} is already ${proposal.status}`)
-  }
-
-  const relPath = overrides?.target_rel_path ?? proposal.target_rel_path
-  const absPath = resolveSafeVaultTarget(vault, relPath)
-
-  let afterContent = ''
-  const { mtimeMs } = await writeQueue.enqueue(() => {
-    const fileExists = existsSync(absPath)
-    const beforeContent = fileExists ? readFileSync(absPath, 'utf8') : ''
-    const currentHash = fileExists ? sha256Text(beforeContent) : null
-
-    const hashToCheck = expectedBaseHash !== undefined ? expectedBaseHash : proposal.base_file_hash
-    if (hashToCheck && currentHash && hashToCheck !== currentHash) {
-      throw new WritebackConflictError(
-        `目标文件 ${relPath} 在审核期间已被外部修改，请先刷新 Diff 再确认写入`,
-        hashToCheck,
-        currentHash,
-      )
-    }
-
-    afterContent = computeMergedMarkdown({
-      beforeContent,
-      fileExists,
-      actionType: overrides?.action_type ?? proposal.action_type,
-      title: proposal.title,
-      targetHeading: overrides?.target_heading !== undefined ? overrides.target_heading : proposal.target_heading,
-      proposedMarkdown: overrides?.proposed_markdown ?? proposal.proposed_markdown,
-      triggerText: proposal.trigger_text,
+  requestId: string
+  expectedBaseHash: string | null
+  overrides?: Partial<Change>
+}): Promise<Applied> {
+  const { vault, store, writeQueue, proposalId, requestId, expectedBaseHash, overrides = {} } = params
+  return writeQueue.enqueue(() => {
+    const request = new CommandRequest(store, proposalId, requestId, {
+      operation: 'write', vaultId: vault.id, root: vault.root_path, expectedBaseHash, overrides,
     })
-
-    return writeQueue.atomicWriteSyncInternal(absPath, afterContent)
+    const prior = request.replay<Applied>()
+    if (prior) return prior
+    const proposal = store.getProposal(proposalId)
+    if (!proposal || proposal.status !== 'pending') throw new CommandError('STALE_PROPOSAL', '提案已处理。')
+    const { binding, current, after } = buildPreview(store, vault, proposal, overrides)
+    if (current.hash !== expectedBaseHash) {
+      throw new WritebackConflictError('目标文件与预览不一致，请重新核对。', expectedBaseHash, current.hash)
+    }
+    const row: Journal = {
+      ...binding, request_id: request.id, fingerprint: request.digest,
+      backup: current.hash === null ? null : current.text,
+    }
+    store.tx(() => {
+      requireReview(store, proposalId, request.id, binding)
+      if (store.getProposal(proposalId)?.status !== 'pending') throw new CommandError('STALE_PROPOSAL', '提案已处理。')
+      request.reserve()
+      store.db.prepare(`INSERT INTO writeback_journal
+        (proposal_id, request_id, fingerprint, vault_id, target_rel_path, target_path, action_type, target_heading,
+         proposed_markdown, before_hash, after_hash, backup, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(row.proposal_id, row.request_id, row.fingerprint, row.vault_id, row.target_rel_path, row.target_path,
+          row.action_type, row.target_heading, row.proposed_markdown, row.before_hash, row.after_hash, row.backup, Date.now())
+    })
+    try {
+      publishMarkdown(vault, row.target_rel_path, row.request_id, row.before_hash, after)
+    } catch (err) {
+      if (readMarkdown(row.target_path).hash === row.before_hash) discardUnpublished(store, row)
+      throw err
+    }
+    const written = readMarkdown(row.target_path)
+    if (written.hash !== row.after_hash) throw new WritebackConflictError('写入后文件已变化，请核对。', row.after_hash, written.hash)
+    return finishWriteback(store, row, written.text)
   })
+}
 
-  // Immediately re-parse and update SQLite FTS5 mirror
-  const parsedBundle = parseMarkdownDocument({
-    vaultId: vault.id,
-    relPath,
-    absPath,
-    markdown: afterContent,
-    mtimeMs,
-  })
-  store.replaceDocumentAndChunks(parsedBundle.doc, parsedBundle.chunks)
-
-  const updated = store.updateProposalStatus(proposalId, 'approved', {
-    proposed_markdown: overrides?.proposed_markdown ?? proposal.proposed_markdown,
-    target_heading: overrides?.target_heading !== undefined ? overrides.target_heading : proposal.target_heading,
-    base_file_hash: parsedBundle.doc.file_hash,
-  })
-
-  return {
-    proposal: updated,
-    absPath,
-    syncedChunks: parsedBundle.chunks.length,
+// Reconcile only known states. A different version belongs to the user, never overwrite it.
+export function reconcileWritebacks(store: AetherStore, vaults: VaultConfig[]): void {
+  const pending = store.db.prepare(`SELECT j.*, r.owner_pid FROM writeback_journal j
+    JOIN command_receipts r ON r.subject = j.proposal_id AND r.request_id = j.request_id
+    JOIN memory_proposals p ON p.id = j.proposal_id WHERE p.status = 'pending'`).all()
+  for (const raw of pending) {
+    if (raw.owner_pid && Number(raw.owner_pid) !== process.pid) {
+      try { process.kill(Number(raw.owner_pid), 0); continue }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ESRCH') continue }
+    }
+    const row = raw as unknown as Journal
+    const vault = vaults.find(v => v.id === row.vault_id)
+    if (!vault) continue
+    try {
+      if (resolveSafeVaultTarget(vault, row.target_rel_path) !== row.target_path) continue
+      const file = readMarkdown(row.target_path)
+      if (file.hash === row.after_hash) {
+        finishWriteback(store, row, file.text)
+      } else if (file.hash === row.before_hash ||
+          (file.hash === null && row.before_hash !== null &&
+            recoverStaging(row.target_path, row.request_id, row.before_hash, row.after_hash))) {
+        discardUnpublished(store, row)
+      } else {
+        console.warn('[aether] 写入状态需人工核对，已保留备份', row.proposal_id)
+      }
+    } catch {
+      console.warn('[aether] 未完成的写入需要核对', row.proposal_id)
+    }
   }
+  store.db.prepare(`DELETE FROM writeback_journal WHERE created_at < ?
+    AND proposal_id IN (SELECT id FROM memory_proposals WHERE status = 'approved')`)
+    .run(Date.now() - BACKUP_RETENTION_MS)
 }
 
 export class RejectionsManager {
@@ -321,6 +346,32 @@ export class RejectionsManager {
     await this.writeQueue.atomicWriteFile(this.rejectionsPath, yamlStr)
     this.store.replaceAllRejections(sanitized)
     return this.store.listRejections()
+  }
+
+  rejectProposal(id: string, requestId: string, reason: string, scope: RejectionItem['scope']) {
+    return this.writeQueue.enqueue(() => this.store.tx(() => {
+      const request = new CommandRequest(this.store, id, requestId, { operation: 'reject', reason, scope })
+      const previous = request.replay<{ proposal: MemoryProposalRecord; rejection: RejectionItem }>()
+      if (previous) return previous
+      const current = this.store.getProposal(id)
+      if (!current || current.status !== 'pending') throw new CommandError('STALE_PROPOSAL', '提案已处理。')
+      requireReview(this.store, id, requestId, { operation: 'reject', proposal: current })
+      request.reserve()
+      const proposal = this.store.updateProposalStatus(id, 'rejected')
+      const existing = this.syncFromDisk()
+      let rejection = existing.find(item => item.source_proposal_id === id)
+      if (!rejection) {
+        rejection = {
+          id: genId('rej'), scope, title: current.title, reason: this.store.redactor.redact(reason),
+          workflow_id: current.workflow_id ?? undefined, node_id: current.node_id ?? undefined,
+          baseline_id: current.baseline_id ?? undefined, source_proposal_id: id, active: true, created_at: nowIso(),
+        }
+        const data = RejectionsFileSchema.parse({ rejections: [rejection, ...existing] })
+        this.writeQueue.atomicWriteSyncInternal(this.rejectionsPath, YAML.stringify(data))
+        this.store.replaceAllRejections(data.rejections)
+      }
+      return request.finish({ proposal, rejection })
+    }))
   }
 
   async addRejection(input: {

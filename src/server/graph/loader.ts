@@ -6,6 +6,7 @@ import type { BaselineDef, BaselineRecord, WorkflowDef, WorkflowRecord } from '.
 import type { AetherPaths } from '../config.js'
 import type { AetherStore } from '../db/store.js'
 import { nowIso } from '../db/store.js'
+import { assertExecutableWorkflow } from './validation.js'
 import { SerialWriteQueue, sha256Text } from '../sync/write-queue.js'
 
 function deepMergeObjects<T extends Record<string, unknown>>(base: T, override: Record<string, unknown>): T {
@@ -180,6 +181,7 @@ export class GraphConfigLoader {
       cleanYaml = YAML.stringify(parsed)
     }
 
+    assertExecutableWorkflow(parsed)
     const filePath = join(this.paths.workflowsDir, `${parsed.id}.yaml`)
     const { sha256 } = await this.writeQueue.atomicWriteFile(filePath, cleanYaml)
     const rec: WorkflowRecord = {

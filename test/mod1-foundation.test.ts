@@ -80,6 +80,7 @@ test('Module 1: AetherStore BEGIN IMMEDIATE atomic commit & rollback integrity',
       store.tx(() => {
         store.transitionTaskAtomically({
           taskId,
+          expectedRevision: task.revision,
           status: 'needs_you',
           currentNodeId: 'n_report',
           checkResults: [{ nodeId: 'n_manifest', checkId: 'chk_1', status: 'pass', detail: 'ok' }],

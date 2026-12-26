@@ -14,7 +14,7 @@ import { SseBus } from './http/sse.js'
 import { SecretRedactor } from './security/redactor.js'
 import { SerialWriteQueue } from './sync/write-queue.js'
 import { VaultSyncEngine } from './vault/watcher.js'
-import { RejectionsManager } from './vault/writeback.js'
+import { reconcileWritebacks, RejectionsManager } from './vault/writeback.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const REPO_ROOT = resolve(HERE, '..', '..')
@@ -73,6 +73,7 @@ export async function startAetherDaemon(opts?: {
   const rejections = new RejectionsManager(paths.rejectionsPath, store, writeQueue)
   rejections.syncFromDisk()
 
+  reconcileWritebacks(store, config.vaults)
   const vaultSync = new VaultSyncEngine(config.vaults, store, writeQueue, (payload) => {
     sse.emit('vault:synced', payload)
   })
@@ -105,6 +106,7 @@ export async function startAetherDaemon(opts?: {
     },
   )
 
+  engine.reconcileInterruptedChecks()
   const scheduler = new AutomationScheduler(
     config,
     paths,

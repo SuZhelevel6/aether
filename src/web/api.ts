@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import type {
   AssetLogRecord,
+  DecisionTicket,
   AssetSessionRecord,
   AutomationRecord,
   AutomationRunRecord,
@@ -27,6 +28,8 @@ import type {
 } from '../shared/types'
 
 export interface WritebackPreviewDto {
+  request_id: string
+  writeback_mode: 'reviewed' | 'preview_only'
   abs_path: string
   file_exists: boolean
   current_hash: string | null
@@ -38,6 +41,7 @@ export interface WritebackPreviewDto {
 
 export interface TaskDetailDto {
   task: TaskRecord
+  decision: DecisionTicket | null
   events: TaskEventRecord[]
   checks: TaskCheckResultRecord[]
   snapshots: GitSnapshotRecord[]
@@ -80,31 +84,25 @@ export const api = {
     body: JSON.stringify(payload),
   }),
   getTaskDetail: (taskId: string) => requestJson<TaskDetailDto>(`/api/tasks/${taskId}`),
-  approveTask: (taskId: string, note?: string) =>
+  approveTask: (taskId: string, ticket: DecisionTicket, note?: string) =>
     requestJson<{ task: TaskRecord; completed: boolean }>(`/api/tasks/${taskId}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ ...ticket, note }),
     }),
-  rejectTask: (taskId: string, reason: string) =>
+  rejectTask: (taskId: string, ticket: DecisionTicket, reason: string) =>
     requestJson<{ task: TaskRecord }>(`/api/tasks/${taskId}/reject`, {
       method: 'POST',
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ ...ticket, reason }),
     }),
-  unblockTask: (taskId: string, note?: string) =>
+  unblockTask: (taskId: string, ticket: DecisionTicket, note?: string) =>
     requestJson<{ task: TaskRecord; completed: boolean }>(`/api/tasks/${taskId}/unblock`, {
       method: 'POST',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ ...ticket, note }),
     }),
   getSnapshotDiff: (taskId: string, snapshotId: string) =>
     requestJson<{ snapshot: GitSnapshotRecord; diff: string }>(
       `/api/tasks/${taskId}/snapshots/${snapshotId}/diff`,
     ),
-  restoreSnapshot: (taskId: string, snapshotId: string) =>
-    requestJson<{ ok: boolean; restored: GitSnapshotRecord }>(
-      `/api/tasks/${taskId}/snapshots/${snapshotId}/restore`,
-      { method: 'POST', body: '{}' },
-    ),
-
   // Staging Proposals
   listProposals: (status?: 'pending' | 'approved' | 'rejected') =>
     requestJson<{ proposals: MemoryProposalRecord[] }>(
@@ -126,20 +124,23 @@ export const api = {
   approveProposal: (
     proposalId: string,
     body: {
-      base_file_hash?: string | null
+      request_id: string
+      base_file_hash: string | null
       proposed_markdown?: string
       target_heading?: string | null
       action_type?: ProposalActionType
       target_rel_path?: string
     },
   ) =>
-    requestJson<{ proposal: MemoryProposalRecord; abs_path: string; new_hash: string }>(
+    requestJson<{ proposal: MemoryProposalRecord; absPath: string; syncedChunks: number }>(
       `/api/proposals/${proposalId}/approve`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
+  reviewRejection: (id: string) =>
+    requestJson<{ proposal: MemoryProposalRecord; request_id: string }>('/api/proposals/' + id),
   rejectProposal: (
     proposalId: string,
-    body: { reason: string; scope: RejectionScope; title?: string },
+    body: { request_id: string; reason: string; scope: RejectionScope },
   ) =>
     requestJson<{ proposal: MemoryProposalRecord; rejection: RejectionItem }>(
       `/api/proposals/${proposalId}/reject`,

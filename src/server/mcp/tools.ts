@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { CommandError } from '../db/requests.js'
+import { readMarkdown, resolveSafeVaultTarget } from '../vault/publish.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
@@ -10,7 +10,6 @@ import { scanSessionArchives } from '../assets/session-scanner.js'
 import type { AetherStore } from '../db/store.js'
 import { genId, nowIso } from '../db/store.js'
 import type { WorkflowEngine } from '../graph/engine.js'
-import { sha256Text } from '../sync/write-queue.js'
 import { searchKnowledgeChunks } from '../vault/parser.js'
 
 const optBool = () =>
@@ -42,7 +41,7 @@ function formatMcpError(err: unknown): ToolResult {
   const message = err instanceof Error ? err.message : String(err)
   return {
     isError: true,
-    content: [{ type: 'text', text: JSON.stringify({ error: message }, null, 2) }],
+    content: [{ type: 'text', text: JSON.stringify({ error: message, code: err instanceof CommandError ? err.code : 'INVALID_REQUEST' }, null, 2) }],
   }
 }
 
@@ -161,6 +160,9 @@ export function createAetherMcpServer(deps: McpDeps): Server {
         return formatMcpPayload(
           {
             task_id: res.task.id,
+            expected_revision: res.task.revision,
+            node_id: res.task.current_node_id,
+            attempt: res.task.attempt,
             status: res.task.status,
             current_node_id: res.task.current_node_id,
             gated: Boolean(res.gated),
@@ -178,13 +180,16 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       description:
         '断线重连、会话上下文压缩后无损恢复现场，或在人类于 Web/CLI 放行门禁后领取下一节点合成简报与已完成历史轨迹。',
       schema: z.object({
-        task_id: z.string().optional().describe('任务 ID；省略时自动选取最近活跃的可推进任务'),
+        task_id: z.string().optional().describe('任务 ID；仅有一个活跃任务时可省略'),
       }),
       handler: (args) => {
         const res = deps.engine.getNextBrief(args.task_id)
         return formatMcpPayload(
           {
             task_id: res.task.id,
+            expected_revision: res.task.revision,
+            node_id: res.task.current_node_id,
+            attempt: res.task.attempt,
             title: res.task.title,
             status: res.task.status,
             wait_reason: res.task.wait_reason,
@@ -201,9 +206,13 @@ export function createAetherMcpServer(deps: McpDeps): Server {
     defineTool({
       name: 'aether_step_done',
       description:
-        '上报当前节点完成、产出键值与分支 outcome。服务端自动运行客观校验器（pass/fail/not_run）及 fanout 完整性检查：通过且无 human 门禁则直接下发下一节点简报；遇 human 门禁或回路熔断则返回本地审批链接优雅结束本轮。',
+        '按最近一次 start、next 或 step_done 返回的 node_id、attempt 和 expected_revision 提交结果。每次提交使用唯一 request_id，网络重试时保持内容和编号不变。检查失败时修正内容，使用新编号重交。待人工确认时停止执行。',
       schema: z.object({
         task_id: z.string().min(1).describe('任务 ID'),
+        request_id: z.string().trim().min(1).max(128).describe('为本次提交生成唯一 ID。网络重试必须复用相同 ID 和完全相同的参数'),
+        expected_revision: z.number().int().nonnegative().describe('上次 start、next 或 step_done 返回的 expected_revision'),
+        node_id: z.string().min(1).nullable().describe('本次处理的节点 ID，自由任务传 null'),
+        attempt: z.number().int().positive().describe('本次处理的轮次，取自简报元数据'),
         summary: z.string().min(1).describe('本节点完成结论与核心证据摘要'),
         outputs: z.record(z.string(), z.unknown()).optional().describe('本节点产出的结构化键值，供下游节点引用'),
         outcome: z.string().optional().describe('当存在多条命名条件出边时，指定所走分支的 when 名称'),
@@ -222,6 +231,10 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       handler: (args) => {
         const res = deps.engine.completeStep({
           taskId: args.task_id,
+          request_id: args.request_id,
+          expected_revision: args.expected_revision,
+          node_id: args.node_id,
+          attempt: args.attempt,
           summary: args.summary,
           outputs: args.outputs,
           outcome: args.outcome,
@@ -231,6 +244,9 @@ export function createAetherMcpServer(deps: McpDeps): Server {
           {
             result: res.status,
             task_id: res.task.id,
+            expected_revision: res.task.revision,
+            node_id: res.task.current_node_id,
+            attempt: res.task.attempt,
             task_status: res.task.status,
             current_node_id: res.task.current_node_id,
             checks: res.checks,
@@ -397,12 +413,12 @@ export function createAetherMcpServer(deps: McpDeps): Server {
       }),
       handler: (args) => {
         const vault =
-          (args.vault_id ? deps.vaults.find((v) => v.id === args.vault_id) : undefined) ?? deps.vaults[0]
+          args.vault_id ? deps.vaults.find(v => v.id === args.vault_id) : deps.vaults[0]
         if (!vault) throw new Error('当前未配置可用的知识库 Vault')
 
         const task = args.task_id ? deps.store.getTask(args.task_id) : null
-        const absTarget = join(vault.root_path, args.target_rel_path)
-        const baseHash = existsSync(absTarget) ? sha256Text(readFileSync(absTarget, 'utf8')) : null
+        const absTarget = resolveSafeVaultTarget(vault, args.target_rel_path)
+        const baseHash = readMarkdown(absTarget).hash
 
         const prop = deps.store.createProposal({
           id: genId('prop'),

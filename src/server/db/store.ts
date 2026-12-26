@@ -12,6 +12,7 @@ import type {
   KbChunkRecord,
   KbDocumentRecord,
   MemoryProposalRecord,
+  PendingDecision,
   RejectionItem,
   TaskCheckResultRecord,
   TaskEventRecord,
@@ -21,6 +22,7 @@ import type {
   WorkflowRecord,
 } from '../../shared/types.js'
 import { SecretRedactor } from '../security/redactor.js'
+import { CommandError } from './requests.js'
 import { SCHEMA_SQL } from './schema.js'
 
 export function genId(prefix: string): string {
@@ -39,7 +41,43 @@ export class AetherStore {
   constructor(dbPath: string, redactor: SecretRedactor = new SecretRedactor()) {
     this.db = new DatabaseSync(dbPath)
     this.redactor = redactor
-    this.db.exec(SCHEMA_SQL)
+    try {
+      this.db.exec(SCHEMA_SQL)
+    } catch (err) {
+      this.db.close()
+      if (err instanceof Error && err.message.includes('no such module: fts5')) {
+        throw new Error('本机 Node 缺少 SQLite FTS5。请运行 node scripts/check-runtime.mjs 并切换到具备 FTS5 的构建。', { cause: err })
+      }
+      throw err
+    }
+    this.tx(() => {
+      const add = (table: string, column: string, definition: string) => {
+        if (!this.db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+        }
+      }
+      const legacy = !this.db.prepare('PRAGMA table_info(tasks)').all().some(c => c.name === 'pending_json')
+      add('tasks', 'revision', 'INTEGER NOT NULL DEFAULT 0')
+      add('tasks', 'attempt', 'INTEGER NOT NULL DEFAULT 1')
+      add('tasks', 'pending_json', 'TEXT')
+      add('task_check_results', 'attempt', 'INTEGER NOT NULL DEFAULT 0')
+      if (legacy) this.migrateActiveTasks()
+    })
+  }
+
+  // Old checkpoints and failed checks could already have written unverified
+  // data to outputs. Retain that data in history, never approve it implicitly.
+  private migrateActiveTasks(): void {
+    for (const task of this.listTasks({ includeCompleted: false })) {
+      const node = task.current_node_id
+      const draft = node ? task.outputs[node] : undefined
+      if (node && draft) delete task.outputs[node]
+      const pending = task.status === 'needs_you' ? { kind: 'legacy' }
+        : task.status === 'blocked' && !task.wait_reason?.startsWith('depends_on:') ? { kind: 'unblock' } : null
+      this.db.prepare(`UPDATE tasks SET pending_json = ?, outputs_json = ?, revision = revision + 1 WHERE id = ?`)
+        .run(pending ? JSON.stringify(pending) : null, JSON.stringify(task.outputs), task.id)
+      this.appendTaskEventInternal(task.id, node, 'legacy_task_review', { draft, unverified: true }, 'system')
+    }
   }
 
   close(): void {
@@ -551,7 +589,7 @@ export class AetherStore {
   // -------------------- Tasks, Events, Checks & Snapshots --------------------
 
   createTaskWithEvent(
-    task: TaskRecord,
+    task: Omit<TaskRecord, 'revision' | 'attempt' | 'pending'> & { pending?: PendingDecision | null },
     eventType: string,
     payload: Record<string, unknown>,
     actor: TaskEventRecord['actor'] = 'agent',
@@ -583,6 +621,9 @@ export class AetherStore {
           task.updated_at,
         )
 
+      if (task.pending) {
+        this.db.prepare('UPDATE tasks SET pending_json = ? WHERE id = ?').run(JSON.stringify(task.pending), task.id)
+      }
       const eventSeq = this.appendTaskEventInternal(task.id, task.current_node_id, eventType, payload, actor)
       return { task: this.getTask(task.id)!, eventSeq }
     })
@@ -594,6 +635,9 @@ export class AetherStore {
   transitionTaskAtomically(params: {
     taskId: string
     status: TaskStatus
+    expectedRevision: number
+    pending?: PendingDecision | null
+    nextAttempt?: boolean
     waitReason?: string | null
     currentNodeId?: string | null
     outputs?: Record<string, Record<string, unknown>>
@@ -608,15 +652,19 @@ export class AetherStore {
       const existing = this.getTask(params.taskId)
       if (!existing) throw new Error(`Task not found: ${params.taskId}`)
 
+      if (existing.revision !== params.expectedRevision) throw new CommandError('STALE_REVISION', '任务已更新。')
+      if (existing.status === 'completed' || existing.status === 'cancelled') {
+        throw new CommandError('TERMINAL_TASK', '任务已结束。')
+      }
       const now = nowIso()
 
       if (params.checkResults && params.checkResults.length > 0) {
         const insCheck = this.db.prepare(
-          `INSERT INTO task_check_results (task_id, node_id, check_id, status, detail, checked_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO task_check_results (task_id, node_id, check_id, status, detail, checked_at, attempt)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         for (const cr of params.checkResults) {
-          insCheck.run(params.taskId, cr.nodeId, cr.checkId, cr.status, this.redactor.redact(cr.detail), now)
+          insCheck.run(params.taskId, cr.nodeId, cr.checkId, cr.status, this.redactor.redact(cr.detail), now, existing.attempt)
         }
       }
 
@@ -630,32 +678,36 @@ export class AetherStore {
             : null
           : existing.wait_reason
 
-      this.db
+      const updated = this.db
         .prepare(
           `UPDATE tasks
-           SET status = ?,
+           SET status = ?, revision = revision + 1, attempt = attempt + ?, pending_json = ?,
                wait_reason = ?,
                current_node_id = ?,
                outputs_json = ?,
                visit_counts_json = ?,
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND revision = ?`,
         )
         .run(
           params.status,
+          params.nextAttempt ? 1 : 0,
+          params.pending ? JSON.stringify(this.redactor.redactValue(params.pending)) : null,
           nextWaitReason,
           nextNode,
           JSON.stringify(nextOutputs),
           JSON.stringify(nextVisits),
           now,
           params.taskId,
+          params.expectedRevision,
         )
+      if (!updated.changes) throw new CommandError('STALE_REVISION', '任务已更新。')
 
       const eventSeq = this.appendTaskEventInternal(
         params.taskId,
         params.eventNodeId !== undefined ? params.eventNodeId : existing.current_node_id,
         params.eventType,
-        params.eventPayload,
+        { ...params.eventPayload, attempt: existing.attempt, revision: existing.revision + 1 },
         params.actor,
       )
 
@@ -698,15 +750,23 @@ export class AetherStore {
   private refreshDependentBlockedTasksInternal(): void {
     const blocked = this.listTasks({ status: 'blocked' })
     for (const t of blocked) {
-      if (t.depends_on.length === 0) continue
+      if (t.depends_on.length === 0 || t.pending) continue
       const allDone = t.depends_on.every((depId) => {
         const dep = this.getTask(depId)
         return dep?.status === 'completed'
       })
       if (allDone && t.wait_reason?.startsWith('depends_on:')) {
-        this.db
-          .prepare(`UPDATE tasks SET status = 'ready', wait_reason = NULL, updated_at = ? WHERE id = ?`)
-          .run(nowIso(), t.id)
+        const workflow = t.workflow_id ? this.getWorkflow(t.workflow_id) : null
+        const node = workflow?.parsed.nodes.find(n => n.id === t.current_node_id)
+        const writeGate = t.policy === 'non_destructive' && node?.permission === 'mutating'
+        const pending: PendingDecision | null = writeGate ? {
+          kind: 'write', workflow_hash: workflow!.file_hash,
+          baseline_hash: t.baseline_id ? this.getBaseline(t.baseline_id)?.file_hash ?? null : null,
+        } : null
+        this.db.prepare(`UPDATE tasks SET status = ?, wait_reason = ?, pending_json = ?,
+          revision = revision + 1, updated_at = ? WHERE id = ?`)
+          .run(writeGate ? 'needs_you' : 'ready', writeGate ? 'non_destructive_mutating_node:' + node!.id : null,
+            pending ? JSON.stringify(pending) : null, nowIso(), t.id)
         this.appendTaskEventInternal(t.id, t.current_node_id, 'dependencies_resolved', {}, 'system')
       }
     }
@@ -759,6 +819,7 @@ export class AetherStore {
       task_id: String(r.task_id),
       node_id: String(r.node_id),
       check_id: String(r.check_id),
+      attempt: Number(r.attempt),
       status: r.status as CheckStatus,
       detail: String(r.detail),
       checked_at: String(r.checked_at),
@@ -833,6 +894,9 @@ export class AetherStore {
     return {
       id: String(r.id),
       title: String(r.title),
+      revision: Number(r.revision),
+      attempt: Number(r.attempt),
+      pending: r.pending_json ? JSON.parse(String(r.pending_json)) : null,
       mode: r.mode as 'workflow' | 'freeform',
       workflow_id: r.workflow_id ? String(r.workflow_id) : null,
       baseline_id: r.baseline_id ? String(r.baseline_id) : null,
@@ -915,11 +979,15 @@ export class AetherStore {
   updateProposalStatus(
     id: string,
     status: 'approved' | 'rejected',
-    updates?: { proposed_markdown?: string; target_heading?: string | null; base_file_hash?: string | null },
+    updates?: Partial<Pick<MemoryProposalRecord, 'proposed_markdown' | 'target_heading' | 'base_file_hash' | 'target_rel_path' | 'action_type'>>,
   ): MemoryProposalRecord {
     this.tx(() => {
       const existing = this.getProposal(id)
       if (!existing) throw new Error(`Proposal not found: ${id}`)
+      if (existing.status !== 'pending' || (status === 'rejected' &&
+        this.db.prepare('SELECT 1 FROM writeback_journal WHERE proposal_id = ?').get(id))) {
+        throw new CommandError('STALE_PROPOSAL', '提案已处理或正在写入。')
+      }
       const md =
         updates?.proposed_markdown !== undefined
           ? this.redactor.redact(updates.proposed_markdown)
@@ -929,10 +997,11 @@ export class AetherStore {
       this.db
         .prepare(
           `UPDATE memory_proposals
-           SET status = ?, proposed_markdown = ?, target_heading = ?, base_file_hash = ?, reviewed_at = ?
-           WHERE id = ?`,
+           SET status = ?, proposed_markdown = ?, target_heading = ?, base_file_hash = ?, reviewed_at = ?,
+               target_rel_path = ?, action_type = ? WHERE id = ? AND status = 'pending'`,
         )
-        .run(status, md, heading, baseHash, nowIso(), id)
+        .run(status, md, heading, baseHash, nowIso(), updates?.target_rel_path ?? existing.target_rel_path,
+          updates?.action_type ?? existing.action_type, id)
     })
     return this.getProposal(id)!
   }

@@ -28,7 +28,7 @@ function getNestedJsonProp(obj: unknown, dotPath: string): unknown {
   return cur
 }
 
-function isNonEmptyValue(val: unknown): boolean {
+export function isNonEmptyValue(val: unknown): boolean {
   if (val === null || val === undefined) return false
   if (typeof val === 'string') return val.trim().length > 0
   if (Array.isArray(val)) return val.length > 0
@@ -223,12 +223,27 @@ export function validateFanoutSubItems(
     out: Record<string, Record<string, unknown>>
   },
 ): FanoutValidationResult {
+  if (!node.fanout?.enabled && subItems?.length) {
+    return { valid: false, hasFailedItems: false, errorMessage: '本节点不支持扇出子项。' }
+  }
   if (!node.fanout?.enabled) {
     return { valid: true, hasFailedItems: false }
   }
 
   const expectedItems = resolveFanoutItems(node, ctx)
   const provided = subItems ?? []
+
+  if (!provided.length && node.fanout.require_all_items !== false) {
+    return { valid: false, hasFailedItems: false, errorMessage: '缺少扇出子项。' }
+  }
+  const ids = provided.map(item => item.item_id)
+  const expected = new Set(expectedItems)
+  if (node.fanout.items_from && (!expected.size || expected.size !== expectedItems.length)) {
+    return { valid: false, hasFailedItems: false, errorMessage: '扇出来源为空或编号重复，请检查上游产出。' }
+  }
+  if (new Set(ids).size !== ids.length || ids.some(id => !id.trim() || (expected.size && !expected.has(id)))) {
+    return { valid: false, hasFailedItems: false, errorMessage: '存在重复、空白或未知的扇出子项。' }
+  }
 
   // Non-done items must carry an explicit reason
   for (const item of provided) {

@@ -68,7 +68,7 @@ export async function ensureDaemonRunningWithLock(params: {
         const child = spawn(process.execPath, [cliScript, 'serve'], {
           detached: true,
           stdio: ['ignore', logFile, logFile],
-          env: process.env,
+          env: { ...process.env, AETHER_HOME: paths.homeDir },
         })
         child.unref()
         closeSync(logFile)

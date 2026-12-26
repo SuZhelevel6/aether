@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS rejections (
 
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL DEFAULT 0,
+  attempt INTEGER NOT NULL DEFAULT 1,
+  pending_json TEXT,
   title TEXT NOT NULL,
   mode TEXT NOT NULL,
   workflow_id TEXT,
@@ -115,12 +118,49 @@ CREATE TABLE IF NOT EXISTS task_events (
 
 CREATE TABLE IF NOT EXISTS task_check_results (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  attempt INTEGER NOT NULL DEFAULT 0,
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   node_id TEXT NOT NULL,
   check_id TEXT NOT NULL,
   status TEXT NOT NULL,
   detail TEXT NOT NULL,
   checked_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_tickets (
+  request_id TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  binding TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_expiration ON review_tickets(expires_at);
+
+CREATE TABLE IF NOT EXISTS command_receipts (
+  subject TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  response_json TEXT,
+  owner_pid INTEGER,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(subject, request_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_pending_command ON command_receipts(subject)
+  WHERE response_json IS NULL;
+
+CREATE TABLE IF NOT EXISTS writeback_journal (
+  proposal_id TEXT PRIMARY KEY REFERENCES memory_proposals(id),
+  request_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  vault_id TEXT NOT NULL,
+  target_rel_path TEXT NOT NULL,
+  target_path TEXT NOT NULL,
+  action_type TEXT NOT NULL,
+  target_heading TEXT,
+  proposed_markdown TEXT NOT NULL,
+  before_hash TEXT,
+  after_hash TEXT NOT NULL,
+  backup TEXT,
+  created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS git_snapshots (

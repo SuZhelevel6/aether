@@ -16,6 +16,7 @@
     "build": "npm run build:web && npm run build:server && npm run build:plugin",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit && tsc -p plugins/dsh-plugin/tsconfig.json --noEmit",
     "test": "tsx --test test/*.test.ts",
+    "test:batch-a": "tsx --test test/batch-a-*.test.ts",
     "start": "node dist/server/cli.js serve"
   },
   "engines": {
