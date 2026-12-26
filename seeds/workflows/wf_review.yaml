@@ -1,0 +1,61 @@
+id: wf_review
+name: 文档评审示例
+summary: 从已有文档清单中选择章节，逐项核对并汇总评审结果。
+entry_node: n_manifest
+inputs:
+  - key: folder
+    required: true
+    description: 包含 manifest.json 和 sections.json 的示例目录
+nodes:
+  - id: n_manifest
+    name: 检查清单
+    action: "检查 {{inputs.folder}} 中的 manifest.json，确认 files 列出了待审文档，返回目录路径。"
+    baseline_keys: [conventions.checklist]
+    outputs: [folder]
+    guard:
+      checks:
+        - id: manifest_exists
+          kind: file_exists
+          path: "{{out.n_manifest.folder}}/manifest.json"
+        - id: files_present
+          kind: json_fields
+          path: "{{out.n_manifest.folder}}/manifest.json"
+          non_empty_paths: [files]
+  - id: n_sections
+    name: 确认章节
+    action: "读取 sections.json 中的章节编号。需要补充说明时返回 clarify，否则返回 ready。"
+    outputs: [section_ids]
+    guard:
+      checks:
+        - id: sections_exist
+          kind: file_exists
+          path: "{{out.n_manifest.folder}}/sections.json"
+  - id: n_clarify
+    name: 核对术语
+    action: 查阅文档附录，列出术语的定义和出处。
+  - id: n_review
+    name: 逐章评审
+    action: 分别核对每章的链接、术语和示例，记录问题位置。
+    fanout:
+      enabled: true
+      items_from: "{{out.n_sections.section_ids}}"
+  - id: n_check
+    name: 复核评审意见
+    action: 对照项目文件逐条复核意见，缺少术语定义时返回 revisit。
+    baseline_keys: [paths.code_root]
+    fanout:
+      enabled: true
+      items_from: "{{out.n_sections.section_ids}}"
+  - id: n_report
+    name: 确认评审结果
+    action: 按章节汇总评审意见，交由用户确认。
+    guard:
+      checkpoint: human
+edges:
+  - { from: n_manifest, to: n_sections }
+  - { from: n_sections, to: n_clarify, when: clarify }
+  - { from: n_sections, to: n_review, when: ready }
+  - { from: n_clarify, to: n_review }
+  - { from: n_review, to: n_check }
+  - { from: n_check, to: n_report, default: true }
+  - { from: n_check, to: n_clarify, when: revisit, backtrack: true, max_triggers: 2 }

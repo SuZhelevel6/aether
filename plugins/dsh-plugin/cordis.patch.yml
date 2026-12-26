@@ -1,0 +1,5 @@
+# Cordis patch manifest for DeepSeek Harness (@aether/dsh-plugin)
+plugins:
+  "@aether/dsh-plugin":
+    endpoint: "http://127.0.0.1:7520"
+    autoInjectResumeAnchor: true

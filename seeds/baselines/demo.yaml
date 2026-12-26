@@ -1,0 +1,9 @@
+id: demo
+name: 示例项目
+description: 仅用于演示。按需配置本地目录，默认不绑定任何仓库。
+paths:
+  code_root: ""
+conventions:
+  checklist: "每条建议都需指明文档章节和修改理由。"
+labels:
+  conventions.checklist: 评审要求
