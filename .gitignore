@@ -58,4 +58,9 @@ aetherd.lock
 *.local.json
 *.local.yaml.*
 *.local.yml.*
-\n.access-*\n.aether-demo-*/\n*.tgz\n
+
+# Local API credentials, temporary demo data and package archives
+.access-*
+.aether-demo-*/
+run_*.mcp.json
+*.tgz
